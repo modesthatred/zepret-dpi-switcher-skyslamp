@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "AutoSwitch Reporter",
+  "version": "1.2",
+  "description": "Компактно сообщает AutoSwitch ошибки потока YouTube.",
+  "permissions": ["webRequest", "tabs"],
+  "host_permissions": [
+    "*://*.youtube.com/*",
+    "*://*.googlevideo.com/*",
+    "*://*.youtu.be/*",
+    "http://127.0.0.1:8787/*"
+  ],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "AutoSwitch Reporter" }
+}

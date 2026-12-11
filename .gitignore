@@ -1,0 +1,14 @@
+# Сторонний zapret (бинарники/не наш код) — не кладём в git,
+# AutoSwitch сам находит нужную папку (zapretDir: auto).
+zapret-discord-youtube-*/
+Old/
+
+# Рабочие/временные данные конкретной машины — не история проекта
+AutoSwitch.log
+logs/
+AutoSwitch.stats.json
+
+# Ярлыки/системный мусор
+*.lnk
+Thumbs.db
+desktop.ini
