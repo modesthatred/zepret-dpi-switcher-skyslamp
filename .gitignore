@@ -12,3 +12,6 @@ AutoSwitch.stats.json
 *.lnk
 Thumbs.db
 desktop.ini
+
+# Собранные дистрибутивы (генерируются AutoSwitch-MakePackage.ps1, не часть исходников)
+dist/
