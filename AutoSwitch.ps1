@@ -45,7 +45,7 @@ $CfgFile = if ($ConfigPath) { $ConfigPath } else { Join-Path $DpiRoot 'AutoSwitc
 $LogFile = Join-Path $DpiRoot 'AutoSwitch.log'
 $LogDir  = Join-Path $DpiRoot 'logs'
 
-$AutoSwitchVersion = '2.1.0'
+$AutoSwitchVersion = '2.2.0'
 $script:LogRotateHours = 12   # текущий лог живёт 12 часов, потом уходит в архив
 $script:LogKeepDays    = 7    # архивы храним неделю
 
@@ -108,7 +108,7 @@ $DefaultConfig = [ordered]@{
     telegramSwitch   = $false # переключать стратегию из-за Telegram (по умолч. ВЫКЛ — чтобы не ломать YouTube)
     browserListen    = $true  # слушать реальные ошибки из расширения браузера (127.0.0.1)
     browserPort      = 8787   # порт приёмника расширения
-    disorderVariants = @('1,midsld-1','1,sld+2,midsld+2,endhost-3','1,midsld','1,midsld+1,sld')  # вариации позиции multidisorder (пусто = как в .bat)
+    disorderVariants = @('1,midsld-1','1,sld+2,midsld+2,endhost-3','1,midsld','1,midsld+1,sld')  # вариации позиции multidisorder (пусто = не подменять). "Без disorder" (оригинал стратегии) добавляется автоматически как ещё один вариант в рейтинге.
     extraDomains     = @('modesthate.dpdns.org')  # домены TgWsProxy/прочего для zapret и проверки
 }
 
@@ -341,6 +341,21 @@ function Save-Stats {
     } catch {}
 }
 
+# Полный сброс накопленного рейтинга (например, при переезде на другую сеть/комп).
+# Делает резервную копию старого файла рядом (на случай случайного нажатия),
+# не трогает конфиг/лог/домены.
+function Reset-Stats {
+    try {
+        if (Test-Path -LiteralPath $StatsFile) {
+            $backup = Join-Path $DpiRoot ('AutoSwitch.stats.backup-{0}.json' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            Copy-Item -LiteralPath $StatsFile -Destination $backup -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+    $script:Stats = @{}
+    Save-Stats
+    Write-Log 'Рейтинг стратегий сброшен (новая сеть/комп). Старая копия сохранена рядом (AutoSwitch.stats.backup-*.json).' 'Yellow'
+}
+
 function Update-StrategyScore {
     param([string]$StrategyName, [string]$Key, [double]$DurationSec, [bool]$Failed)
     $k = if ($Key) { $Key } else { $StrategyName }
@@ -368,18 +383,42 @@ function Update-StrategyScore {
     Save-Stats
 }
 
-# лучшая вариация disorder для конкретной стратегии (по накопленному рейтингу)
+# лучшая вариация disorder для конкретной стратегии (по накопленному рейтингу).
+# Индекс $variants.Count (на единицу больше последнего реального варианта) означает
+# "без подмены" — оригинальное значение multidisorder из .bat/service.bat. Он тоже
+# участвует в конкурсе на равных: вдруг для конкретной стратегии/сети стабильнее
+# вообще не трогать disorder.
 function Get-BestVariantIndex {
     param([string]$StrategyName)
     $variants = $Cfg.disorderVariants
     if (-not $variants -or $variants.Count -eq 0) { return -1 }
-    $best = 0; $bestScore = -1.0
-    for ($i = 0; $i -lt $variants.Count; $i++) {
+    $noOverrideIdx = $variants.Count
+    $best = $noOverrideIdx; $bestScore = -1.0
+    for ($i = 0; $i -le $noOverrideIdx; $i++) {
         $key = ('{0}|v{1}' -f $StrategyName, $i)
         $sc = if ($script:Stats.ContainsKey($key)) { [double]$script:Stats[$key].Score } else { 100.0 }
         if ($sc -gt $bestScore) { $bestScore = $sc; $best = $i }
     }
     return $best
+}
+
+# По индексу вариации возвращает строку для подмены multidisorder:pos=... или $null,
+# если индекс "вне списка" — значит выбран вариант "без подмены" (оригинал стратегии).
+function Get-VariantOverrideString {
+    param([int]$VariantIdx)
+    $variants = $Cfg.disorderVariants
+    if (-not $variants -or $variants.Count -eq 0) { return $null }
+    if ($VariantIdx -ge 0 -and $VariantIdx -lt $variants.Count) { return $variants[$VariantIdx] }
+    return $null  # индекс == $variants.Count -> "без подмены"
+}
+
+# Текст для лога: отличает "подмена выключена в конфиге" (VariantIdx = -1) от
+# "выбран вариант 'без override'" (VariantIdx >= 0, но VariantOverride = $null).
+function Get-VariantLogText {
+    param([string]$VariantOverride, [int]$VariantIdx)
+    if ($VariantIdx -lt 0) { return '' }
+    if ($VariantOverride) { return ' | disorder: ' + $VariantOverride }
+    return ' | disorder: оригинал (без подмены)'
 }
 
 function Get-NextBestStrategy {
@@ -713,7 +752,7 @@ if (-not $current) { $current = $strategies[0] }
 $script:variantOverride = $null
 $script:activeVariantIdx = -1
 $vi = Get-BestVariantIndex -StrategyName $current.Name
-if ($vi -ge 0) { $script:activeVariantIdx = $vi; $script:variantOverride = $Cfg.disorderVariants[$vi] }
+if ($vi -ge 0) { $script:activeVariantIdx = $vi; $script:variantOverride = Get-VariantOverrideString -VariantIdx $vi }
 
 Add-ExtraDomains
 
@@ -722,7 +761,7 @@ if (-not (Start-Strategy -Strategy $current)) {
     Write-Log ("Не удалось запустить стратегию {0}" -f $current.Name) 'Red'
     Read-Host 'Enter для выхода'; exit 1
 }
-$variantTxt = if ($script:variantOverride) { ' | disorder: ' + $script:variantOverride } else { '' }
+$variantTxt = Get-VariantLogText -VariantOverride $script:variantOverride -VariantIdx $script:activeVariantIdx
 Write-Log ("Активна стратегия: {0}{1}" -f $current.Name, $variantTxt) 'Green'
 
 # ---------- состояние ----------
@@ -861,11 +900,11 @@ function Do-Cycle {
     # выбираем лучшую вариацию disorder для следующей стратегии
     $vi = Get-BestVariantIndex -StrategyName $next.Name
     $script:activeVariantIdx = $vi
-    $script:variantOverride = if ($vi -ge 0) { $Cfg.disorderVariants[$vi] } else { $null }
+    $script:variantOverride = Get-VariantOverrideString -VariantIdx $vi
 
     $curScore = if ($script:Stats.ContainsKey($script:current.Name)) { [math]::Round($script:Stats[$script:current.Name].Score, 1) } else { 100 }
     $nextScore = if ($script:Stats.ContainsKey($next.Name)) { [math]::Round($script:Stats[$next.Name].Score, 1) } else { 100 }
-    $varTxt = if ($script:variantOverride) { ' disorder=' + $script:variantOverride } else { '' }
+    $varTxt = (Get-VariantLogText -VariantOverride $script:variantOverride -VariantIdx $script:activeVariantIdx) -replace '^ \| disorder: ', ' disorder='
 
     $reason = if ($browserReportsFail) { 'браузер: поток не грузится' }
               elseif ($script:failStreak -ge $Cfg.failSwitchCount) { 'связь падает ({0} подряд)' -f $script:failStreak }
@@ -1063,7 +1102,7 @@ if (-not $Console) {
         $next = Get-NextBestStrategy -CurrentStrategy $script:current -AllStrategies $strategies
         $vi = Get-BestVariantIndex -StrategyName $next.Name
         $script:activeVariantIdx = $vi
-        $script:variantOverride = if ($vi -ge 0) { $Cfg.disorderVariants[$vi] } else { $null }
+        $script:variantOverride = Get-VariantOverrideString -VariantIdx $vi
         Write-Log ('Ручное переключение -> {0}' -f $next.Name) 'Magenta'
         Stop-Winws
         if (Start-Strategy -Strategy $next) {
@@ -1072,6 +1111,21 @@ if (-not $Console) {
         }
         $miCurrent.Text = ('Текущая: ' + $script:current.Name)
         Set-TrayText ('[manual] ' + $script:current.Name)
+    })
+
+    $miResetStats = $menu.Items.Add('Сбросить рейтинг (новая сеть/комп)')
+    $miResetStats.ToolTipText = 'Удаляет накопленную статистику стратегий, чтобы начать обучение заново на новом интернете'
+    $miResetStats.add_Click({
+        $res1 = [System.Windows.Forms.MessageBox]::Show(
+            "Это удалит весь накопленный рейтинг стратегий (кто из них у тебя стабильнее работает).`r`nИспользуй только при переезде на другой комп/сеть/провайдера.`r`n`r`nПродолжить?",
+            'DPI Switcher — сброс рейтинга', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+        if ($res1 -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        $res2 = [System.Windows.Forms.MessageBox]::Show(
+            'Точно? Это действие нельзя отменить одним кликом (хотя старая копия сохранится рядом на всякий случай).',
+            'DPI Switcher — подтверждение', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+        if ($res2 -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        Reset-Stats
+        [void][System.Windows.Forms.MessageBox]::Show('Готово. Рейтинг обнулён, старая копия сохранена рядом с AutoSwitch (AutoSwitch.stats.backup-*.json).', 'DPI Switcher')
     })
 
     $miBrowser = $menu.Items.Add('Проверить/оптимизировать браузер')
