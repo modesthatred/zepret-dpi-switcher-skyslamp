@@ -45,7 +45,7 @@ $CfgFile = if ($ConfigPath) { $ConfigPath } else { Join-Path $DpiRoot 'AutoSwitc
 $LogFile = Join-Path $DpiRoot 'AutoSwitch.log'
 $LogDir  = Join-Path $DpiRoot 'logs'
 
-$AutoSwitchVersion = '2.2.0'
+$AutoSwitchVersion = '2.3.0'
 $script:LogRotateHours = 12   # текущий лог живёт 12 часов, потом уходит в архив
 $script:LogKeepDays    = 7    # архивы храним неделю
 
@@ -221,7 +221,13 @@ if (-not $isAdmin) {
 # ---------- автозапуск ----------
 if ($InstallAutostart -or $UninstallAutostart) {
     $taskName = 'AutoSwitch'
-    $psArgs = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"'
+    # Если рядом лежит AutoSwitch.exe (нативный лаунчер) — автозапуск ставим через него:
+    # его манифест сам просит права администратора один раз, без лишних окон/вложенных powershell.
+    # Если exe нет — используем старый способ (powershell.exe -File ...).
+    $exePath = Join-Path $DpiRoot 'AutoSwitch.exe'
+    $useExe  = Test-Path -LiteralPath $exePath
+    $taskExe  = if ($useExe) { $exePath } else { 'powershell.exe' }
+    $taskArgs = if ($useExe) { '' } else { '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"' }
     if ($UninstallAutostart) {
         try {
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
@@ -234,7 +240,8 @@ if ($InstallAutostart -or $UninstallAutostart) {
         exit
     }
     try {
-        $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $psArgs -WorkingDirectory $DpiRoot
+        $action    = if ($taskArgs) { New-ScheduledTaskAction -Execute $taskExe -Argument $taskArgs -WorkingDirectory $DpiRoot }
+                     else            { New-ScheduledTaskAction -Execute $taskExe -WorkingDirectory $DpiRoot }
         $trigger   = New-ScheduledTaskTrigger -AtLogOn
         $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
         $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
@@ -245,8 +252,8 @@ if ($InstallAutostart -or $UninstallAutostart) {
         $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'AutoSwitch.lnk'
         $ws  = New-Object -ComObject WScript.Shell
         $sc  = $ws.CreateShortcut($lnk)
-        $sc.TargetPath = 'powershell.exe'
-        $sc.Arguments  = $psArgs
+        $sc.TargetPath = $taskExe
+        $sc.Arguments  = $taskArgs
         $sc.WorkingDirectory = $DpiRoot
         $sc.WindowStyle = 7
         $sc.Description = 'AutoSwitch (zapret)'

@@ -13,22 +13,24 @@ https://github.com/bol-van/zapret (или готовую сборку `zapret-di
 2. Распакуй `AutoSwitch-v<версия>.zip` прямо в эту папку — чтобы рядом лежали:
    ```
    C:\dpi\AutoSwitch.ps1
-   C:\dpi\AutoSwitch.bat
+   C:\dpi\AutoSwitch.exe
    C:\dpi\autoswitch-extension\
    C:\dpi\zapret-discord-youtube-2.0.0\   <- из шага 1
    ```
-3. Запусти `AutoSwitch-Tray.vbs` (двойной клик) — появится иконка в трее «DPI».
-   При первом запуске Windows попросит права администратора (это нормально,
-   winws/winws2 требует их для драйвера WinDivert).
+3. Запусти `AutoSwitch.exe` (двойной клик) — появится иконка в трее «DPI».
+   При первом запуске Windows попросит права администратора один раз (это
+   нормально, winws/winws2 требует их для драйвера WinDivert).
+   Если `AutoSwitch.exe` не входил в архив (старая сборка пакета) — используй
+   `AutoSwitch-Tray.vbs` вместо него.
 
 ## Шаг 3. (опционально) автозапуск с Windows
 Один раз от администратора:
 ```
-AutoSwitch.bat -InstallAutostart
+AutoSwitch.exe -InstallAutostart
 ```
 Убрать автозапуск:
 ```
-AutoSwitch.bat -UninstallAutostart
+AutoSwitch.exe -UninstallAutostart
 ```
 
 ## Шаг 4. (опционально) расширение браузера

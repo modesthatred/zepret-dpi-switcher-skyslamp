@@ -27,6 +27,7 @@ New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
 $filesToCopy = @(
     'AutoSwitch.ps1',
+    'AutoSwitch.exe',
     'AutoSwitch.bat',
     'AutoSwitch-Console.bat',
     'AutoSwitch-Tray.vbs',
@@ -35,6 +36,10 @@ $filesToCopy = @(
     'AutoSwitch-MakePackage.ps1',
     'INSTALL.md'
 )
+if (-not (Test-Path -LiteralPath (Join-Path $Root 'AutoSwitch.exe'))) {
+    Write-Host 'Внимание: AutoSwitch.exe не найден рядом — пакет соберётся без него (fallback на .bat/.vbs).' -ForegroundColor Yellow
+    Write-Host 'Собери его из launcher\ (dotnet publish) и положи рядом, если хочешь включить в пакет.' -ForegroundColor DarkYellow
+}
 foreach ($f in $filesToCopy) {
     $src = Join-Path $Root $f
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $f) -Force }

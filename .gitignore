@@ -15,3 +15,9 @@ desktop.ini
 
 # Собранные дистрибутивы (генерируются AutoSwitch-MakePackage.ps1, не часть исходников)
 dist/
+
+# Сборочные артефакты лаунчера (.NET) — пересобираются из launcher/*.cs,
+# сам готовый AutoSwitch.exe в корне кладём в git намеренно (чтобы не требовать SDK на машине пользователя)
+launcher/bin/
+launcher/obj/
+launcher/publish/
