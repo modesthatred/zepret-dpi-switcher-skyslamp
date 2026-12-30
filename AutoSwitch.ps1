@@ -46,7 +46,7 @@ $CfgFile = if ($ConfigPath) { $ConfigPath } else { Join-Path $DpiRoot 'AutoSwitc
 $LogFile = Join-Path $DpiRoot 'AutoSwitch.log'
 $LogDir  = Join-Path $DpiRoot 'logs'
 
-$AutoSwitchVersion = '2.6.0'
+$AutoSwitchVersion = '2.6.1'
 $script:LogRotateHours = 12   # текущий лог живёт 12 часов, потом уходит в архив
 $script:LogKeepDays    = 7    # архивы храним неделю
 
@@ -88,6 +88,28 @@ trap {
     exit 1
 }
 
+# Ошибка запуска: в консоли — текст и пауза, в трей-режиме (exe, скрыто) — окно MessageBox,
+# иначе пользователь видел бы просто "ничего не запустилось".
+function Show-StartupError {
+    param([string]$Message)
+    try { Write-Log ('ОШИБКА ЗАПУСКА: ' + ($Message -replace "`r?`n", ' | ')) 'Red' } catch {}
+    if ($Console) {
+        Write-Host $Message -ForegroundColor Red
+        Read-Host 'Enter для выхода'
+        return
+    }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.MessageBox]::Show($Message, 'AutoSwitch — ошибка запуска',
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    } catch {
+        try {
+            Add-Type -AssemblyName PresentationFramework
+            [void][System.Windows.MessageBox]::Show($Message, 'AutoSwitch — ошибка запуска', 'OK', 'Error')
+        } catch {}
+    }
+}
+
 # ---------- конфиг ----------
 $DefaultConfig = [ordered]@{
     zapretDir        = 'auto'  # папка zapret: 'auto' | имя подпапки | полный путь
@@ -102,6 +124,8 @@ $DefaultConfig = [ordered]@{
     autoRanking      = $true  # вести историю стабильности и ротировать по рейтингу
     benchmark        = $false # прогнать все стратегии и выбрать лучшую при старте
     benchmarkSeconds = 6      # сколько секунд тестировать каждую стратегию в бенчмарке
+    firstRunCheck    = $true  # при первом запуске (нет рейтинга) автоматически проверить стратегии и выбрать рабочую
+    preferredStrategies = @('general (ALT14).bat','general (ALT11).bat','general (ALT4).bat','general (ALT12).bat','general (ALT).bat')  # проверенные стратегии: проверяются первыми при первичной проверке и при равном рейтинге
     probeTimeoutMs   = 2000   # таймаут одного запроса
     autoSwitch       = $true  # главный выключатель авто-переключения
     injectDomains    = $true  # подсаживать extraDomains в zapret (list-general-user.txt) при старте
@@ -274,8 +298,8 @@ function Resolve-ZapretDir {
 
 $Root = Resolve-ZapretDir -Spec $Cfg.zapretDir
 if (-not $Root) {
-    Write-Host ("ОШИБКА: не найдена папка zapret (zapretDir='{0}'). Положите AutoSwitch в папку DPI (например C:\dpi), где лежат папки zapret-discord-youtube-*." -f $Cfg.zapretDir) -ForegroundColor Red
-    Read-Host 'Enter для выхода'; exit 1
+    Show-StartupError ("Не найдена папка zapret (zapretDir='{0}').`n`nПоложите папку zapret-discord-youtube-* рядом с AutoSwitch.exe (в папку установки) или переустановите AutoSwitch установщиком — он скачает zapret сам.`n`nПапка AutoSwitch: {1}" -f $Cfg.zapretDir, $DpiRoot)
+    exit 1
 }
 $Bin   = Join-Path $Root 'bin'
 $LISTS = Join-Path $Root 'lists'
@@ -285,10 +309,40 @@ $WinwsExeName  = if (Test-Path -LiteralPath (Join-Path $Bin 'winws2.exe')) { 'wi
 $Winws         = Join-Path $Bin $WinwsExeName
 $script:WinwsProc = [IO.Path]::GetFileNameWithoutExtension($WinwsExeName)  # 'winws2' или 'winws'
 
+# Свежий архив zapret не содержит пользовательских файлов — их обычно создаёт general.bat
+# через service.bat (load_user_lists / load_youtube_ws). Без них winws2 не стартует:
+# в аргументах есть --hostlist-exclude=list-exclude-user.txt и т.п. Создаём сами.
+function Initialize-ZapretUserFiles {
+    $defaults = [ordered]@{
+        'ipset-exclude-user.txt' = '203.0.113.113/32'
+        'list-exclude-user.txt'  = 'domain.example.abc'
+        'list-general-user.txt'  = @('# Never leave this file empty', 'domain.example.abc')
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $LISTS)) { New-Item -ItemType Directory -Path $LISTS -Force | Out-Null }
+        foreach ($name in $defaults.Keys) {
+            $p = Join-Path $LISTS $name
+            if (-not (Test-Path -LiteralPath $p)) {
+                Set-Content -LiteralPath $p -Value $defaults[$name] -Encoding ASCII
+                Write-Log ('Создан стандартный файл zapret: lists\{0}' -f $name) 'DarkGray'
+            }
+        }
+        $utilsDir = Join-Path $Root 'utils'
+        if (-not (Test-Path -LiteralPath $utilsDir)) { New-Item -ItemType Directory -Path $utilsDir -Force | Out-Null }
+        $wsFile = Join-Path $utilsDir 'youtube_ws.enabled'
+        if (-not (Test-Path -LiteralPath $wsFile)) {
+            Set-Content -LiteralPath $wsFile -Value 'mode=ws-disorder' -Encoding ASCII
+            Write-Log 'Создан стандартный файл zapret: utils\youtube_ws.enabled (mode=ws-disorder)' 'DarkGray'
+        }
+    } catch {
+        Write-Log ('Не удалось подготовить пользовательские файлы zapret: ' + $_.Exception.Message) 'DarkYellow'
+    }
+}
+
 # ---------- проверка окружения ----------
 if (-not (Test-Path -LiteralPath $Winws)) {
-    Write-Host "ОШИБКА: не найден $Winws." -ForegroundColor Red
-    Read-Host 'Enter для выхода'; exit 1
+    Show-StartupError ("Не найден {0}.`n`nПапка zapret повреждена или распакована не полностью. Переустановите AutoSwitch установщиком или распакуйте zapret-discord-youtube-* рядом с AutoSwitch.exe." -f $Winws)
+    exit 1
 }
 
 # права администратора
@@ -374,6 +428,9 @@ try { sc.exe delete 'WinDivert14' >$null 2>&1 } catch {}
 
 # включаем TCP timestamps (как это делает service.bat)
 try { netsh interface tcp set global timestamps=enabled >$null 2>&1 } catch {}
+
+# Пользовательские файлы zapret должны существовать до первого запуска winws.
+Initialize-ZapretUserFiles
 
 # ---------- game filter (как в service.bat) ----------
 function Get-GameFilter {
@@ -777,6 +834,7 @@ function Get-Strategies {
         Where-Object { $_.Name -notlike 'service*' } |
         Sort-Object Name |
         ForEach-Object { [pscustomobject]@{ Name = $_.Name; Path = $_.FullName } }
+    $picked = $all
     $pool = $Cfg.strategyPool
     if ($pool -and $pool.Count -gt 0) {
         $sel = @()
@@ -784,9 +842,24 @@ function Get-Strategies {
             $m = $all | Where-Object { $_.Name -eq $n } | Select-Object -First 1
             if ($m) { $sel += $m }
         }
-        if ($sel.Count -gt 0) { return $sel }
+        if ($sel.Count -gt 0) { $picked = $sel }
     }
-    return $all
+    # «Проверенные» стратегии из preferredStrategies идут первыми (в своём порядке),
+    # остальные — следом в порядке strategyPool. Так первичная проверка сначала пробует
+    # то, что уже работало, а не перебирает всё подряд.
+    $pref = @($Cfg.preferredStrategies | Where-Object { $_ } | ForEach-Object { "$_".Trim() } | Select-Object -Unique)
+    if ($pref.Count -gt 0) {
+        $ordered = @()
+        foreach ($n in $pref) {
+            $m = $picked | Where-Object { $_.Name -eq $n } | Select-Object -First 1
+            if ($m) { $ordered += $m }
+        }
+        foreach ($s in $picked) {
+            if (@($ordered | ForEach-Object { $_.Name }) -notcontains $s.Name) { $ordered += $s }
+        }
+        if ($ordered.Count -gt 0) { return $ordered }
+    }
+    return $picked
 }
 
 # ---------- парсинг аргументов winws из .bat ----------
@@ -1043,11 +1116,58 @@ function Invoke-Benchmark {
     return $best.s
 }
 
+# Первичная проверка стратегий (один раз, когда рейтинга ещё нет).
+# Идём по списку сверху вниз: сначала preferredStrategies, потом strategyPool.
+# Первая стратегия, которая реально подняла winws и прошла HTTPS-пробу, сохраняется
+# в рейтинг как стартовая — дальше AutoSwitch стартует сразу с неё и не сканирует всё заново.
+function Invoke-FirstRunCheck {
+    param([array]$Strategies)
+    Write-Log ('=== ПЕРВИЧНАЯ ПРОВЕРКА СТРАТЕГИЙ (один раз): проверяю {0} шт. ===' -f $Strategies.Count) 'Cyan'
+    $chosen = $null
+    $tested = 0
+    foreach ($s in $Strategies) {
+        $tested++
+        Stop-Winws
+        Set-ActiveVariant -StrategyName $s.Name
+        if (-not (Start-Strategy -Strategy $s)) {
+            Write-Log ('  [{0}/{1}] {2}: winws не запустился' -f $tested, $Strategies.Count, $s.Name) 'DarkYellow'
+            continue
+        }
+        Start-Sleep -Milliseconds 1000
+        $h = Get-Health
+        if (-not $h.ok) { Start-Sleep -Milliseconds 700; $h = Get-Health }
+        if ($h.ok) {
+            $latTxt = if ($h.yt.ok -and $h.gv.ok) { '{0}мс (yt+gv)' -f $h.lat }
+                      elseif ($h.yt.ok) { '{0}мс (только yt)' -f $h.lat }
+                      else { '{0}мс (только gv)' -f $h.lat }
+            Write-Log ('  [{0}/{1}] {2}: РАБОТАЕТ, {3}' -f $tested, $Strategies.Count, $s.Name, $latTxt) 'Green'
+            $chosen = $s
+            break
+        }
+        Write-Log ('  [{0}/{1}] {2}: проба не прошла (yt={3}/{4}, gv={5}/{6})' -f $tested, $Strategies.Count, $s.Name, [int]$h.yt.ok, $h.yt.code, [int]$h.gv.ok, $h.gv.code) 'DarkYellow'
+    }
+    if ($chosen) {
+        # Сразу закрепляем выбор в рейтинге, чтобы при следующем запуске стартовать с него.
+        Update-StrategyScore -StrategyName $chosen.Name -DurationSec 30 -Failed $false
+        if ($script:activeVariantIdx -ge 0) {
+            Update-StrategyScore -Key ('{0}|v{1}' -f $chosen.Name, $script:activeVariantIdx) -DurationSec 30 -Failed $false
+        }
+        $varTxt = Get-VariantLogText -VariantOverride $script:variantOverride -VariantIdx $script:activeVariantIdx
+        Write-Log ('Первичная проверка: выбрана {0}{1} — сохранена как стартовая' -f $chosen.Name, $varTxt) 'Green'
+        return $chosen
+    }
+    Write-Log 'Первичная проверка: ни одна стратегия не прошла пробу — запускаю первую, дальше подключится обычный рейтинг' 'Red'
+    return $null
+}
+
 # ============================================================
 #                            СТАРТ
 # ============================================================
 $strategies = Get-Strategies
-if ($strategies.Count -eq 0) { Write-Host 'Не найдены general*.bat' -ForegroundColor Red; Read-Host 'Enter'; exit 1 }
+if ($strategies.Count -eq 0) {
+    Show-StartupError ("В папке zapret не найдены файлы стратегий general*.bat:`n{0}`n`nПохоже, zapret установлен не полностью. Переустановите zapret или AutoSwitch." -f $Root)
+    exit 1
+}
 
 Write-Log '===================================================' 'DarkGray'
 Write-Log ('AutoSwitch v{0} запущен. Стратегий найдено: {1}' -f $AutoSwitchVersion, $strategies.Count) 'Cyan'
@@ -1056,13 +1176,21 @@ Write-Log ('Интервал проверки: {0}с | порог медленн
 Write-Log ('Защита от дребезга: sticky={0}м | cooldown={1}м | браузер: FAIL x{2} за {3}с или простой {4}с, пауза после свитча {5}с | свежий OK {6}с' -f $Cfg.stickyMinutes, $Cfg.cooldownMinutes, $Cfg.browserFailConfirm, $Cfg.browserFailWindowSec, $Cfg.browserStallConfirmSec, $Cfg.browserStabilizeSec, $Cfg.browserOkFreshSec) 'DarkGray'
 Write-Log '===================================================' 'DarkGray'
 
+# Telegram/TgWsProxy: подхватить CF-домены из его конфига и добавить в zapret (до старта/проверки winws)
+Sync-TgwsIntegration -Force | Out-Null
+Add-ExtraDomains
+
 # выбор стартовой стратегии
 Load-Stats
 $current = $null
+$alreadyRunning = $false
 if ($Cfg.benchmark) {
     $current = Invoke-Benchmark -Strategies $strategies
 } elseif ($Cfg.startStrategy) {
     $current = $strategies | Where-Object { $_.Name -eq $Cfg.startStrategy } | Select-Object -First 1
+} elseif ($Cfg.firstRunCheck -and $Cfg.autoRanking -and $script:Stats.Count -eq 0 -and (Test-InternetBaseline)) {
+    $current = Invoke-FirstRunCheck -Strategies $strategies
+    if ($current) { $alreadyRunning = $true }
 } elseif ($Cfg.autoRanking -and $script:Stats.Count -gt 0) {
     # Берем стратегию с наивысшим накопленным рейтингом
     # (при равенстве — более проверенную по SuccessSeconds, затем давно не использованную)
@@ -1070,28 +1198,49 @@ if ($Cfg.benchmark) {
         $ri = Get-StrategyRankInfo -StrategyName $_.Name
         [pscustomobject]@{ Strategy = $_; Score = $ri.Score; SuccessSec = $ri.SuccessSec; LastUsed = $ri.LastUsed }
     })
-    $sortedCur = $curCands | Sort-Object `
+    $curCands = @($curCands | Sort-Object `
         @{Expression = { $_.Score }; Descending = $true }, `
         @{Expression = { $_.SuccessSec }; Descending = $true }, `
         @{Expression = { $_.LastUsed }; Descending = $false }, `
-        @{Expression = { $_.Strategy.Name }; Descending = $false }
-    $current = ($sortedCur | Select-Object -First 1).Strategy
+        @{Expression = { $_.Strategy.Name }; Descending = $false })
+    # При равном рейтинге (например, всё по 100) уважаем порядок preferredStrategies.
+    $top = $curCands[0].Score
+    $tied = @($curCands | Where-Object { $_.Score -eq $top -and $_.SuccessSec -eq $curCands[0].SuccessSec -and $_.LastUsed -eq $curCands[0].LastUsed })
+    $pref = @($Cfg.preferredStrategies | Where-Object { $_ } | ForEach-Object { "$_".Trim() })
+    $pick = $null
+    foreach ($n in $pref) {
+        $m = $tied | Where-Object { $_.Strategy.Name -eq $n } | Select-Object -First 1
+        if ($m) { $pick = $m; break }
+    }
+    if (-not $pick) { $pick = $curCands[0] }
+    $current = $pick.Strategy
 }
 if (-not $current) { $current = $strategies[0] }
 
-# выбираем лучшую вариацию disorder для стартовой стратегии
-$script:variantOverride = $null
-$script:activeVariantIdx = -1
-Set-ActiveVariant -StrategyName $current.Name
-
-# Telegram/TgWsProxy: подхватить CF-домены из его конфига и добавить в zapret (до старта winws)
-Sync-TgwsIntegration -Force | Out-Null
-Add-ExtraDomains
-
-Stop-Winws
-if (-not (Start-Strategy -Strategy $current)) {
-    Write-Log ("Не удалось запустить стратегию {0}" -f $current.Name) 'Red'
-    Read-Host 'Enter для выхода'; exit 1
+if (-not $alreadyRunning) {
+    # Пробуем запустить выбранную; если не поднялась (устаревший рейтинг/сменилась сеть) —
+    # перебираем остальные, пока какая-нибудь не запустится. Без ручного выбора в zapret.
+    $script:variantOverride = $null
+    $script:activeVariantIdx = -1
+    $startOrder = @($current) + @($strategies | Where-Object { $_.Name -ne $current.Name })
+    $started = $false
+    foreach ($cand in $startOrder) {
+        Stop-Winws
+        Set-ActiveVariant -StrategyName $cand.Name
+        if (Start-Strategy -Strategy $cand) {
+            if ($cand.Name -ne $current.Name) {
+                Write-Log ('Стратегия {0} не запустилась — стартую {1}' -f $current.Name, $cand.Name) 'Yellow'
+            }
+            $current = $cand
+            $started = $true
+            break
+        }
+    }
+    if (-not $started) {
+        Write-Log ('Не удалось запустить ни одну стратегию (проверено {0} шт.)' -f $startOrder.Count) 'Red'
+        Show-StartupError ("AutoSwitch не смог запустить winws ни с одной стратегией.`n`nЧто проверить:`n1) Папка zapret лежит рядом с AutoSwitch.exe и в ней есть bin\winws2.exe (или winws.exe).`n2) Антивирус не удалил winws2.exe / WinDivert64.sys.`n3) AutoSwitch запущен от имени администратора.`n`nЛог: {0}" -f $LogFile)
+        exit 1
+    }
 }
 $variantTxt = Get-VariantLogText -VariantOverride $script:variantOverride -VariantIdx $script:activeVariantIdx
 Write-Log ("Активна стратегия: {0}{1}" -f $current.Name, $variantTxt) 'Green'

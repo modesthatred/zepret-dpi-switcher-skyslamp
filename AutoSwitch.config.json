@@ -25,10 +25,18 @@
     "general (EXP).bat",
     "general.bat"
   ],
+  "preferredStrategies": [
+    "general (ALT14).bat",
+    "general (ALT11).bat",
+    "general (ALT4).bat",
+    "general (ALT12).bat",
+    "general (ALT).bat"
+  ],
   "autoRanking": true,
   "disorderVariants": [ "1,midsld-1", "1,sld+2,midsld+2,endhost-3", "1,midsld", "1,midsld+1,sld" ],
   "benchmark": false,
   "benchmarkSeconds": 6,
+  "firstRunCheck": true,
   "probeTimeoutMs": 2000,
   "autoSwitch": true,
   "injectDomains": true,
