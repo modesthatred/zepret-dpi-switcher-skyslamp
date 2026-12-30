@@ -10,7 +10,8 @@
     * если связь пропадает ИЛИ задержка > порога (по умолчанию 500 мс) — сам
       переключается на следующую стратегию (убивает winws и запускает заново);
     * делает это бесконечно, подбирая лучшую стратегию "в моменте";
-    * опционально (Benchmark) один раз прогоняет все стратегии и выбирает лучшую.
+    * опционально (Benchmark) один раз прогоняет все стратегии и выбирает лучшую;
+    * работает скрыто в трее, умеет автозапуск с Windows (галочка в меню трея).
 
   Требования: Windows + PowerShell (встроен). Запуск с правами администратора
   (winws требует админа для драйвера WinDivert). AutoSwitch.bat сам поднимет права.
@@ -45,7 +46,7 @@ $CfgFile = if ($ConfigPath) { $ConfigPath } else { Join-Path $DpiRoot 'AutoSwitc
 $LogFile = Join-Path $DpiRoot 'AutoSwitch.log'
 $LogDir  = Join-Path $DpiRoot 'logs'
 
-$AutoSwitchVersion = '2.3.0'
+$AutoSwitchVersion = '2.6.0'
 $script:LogRotateHours = 12   # текущий лог живёт 12 часов, потом уходит в архив
 $script:LogKeepDays    = 7    # архивы храним неделю
 
@@ -104,12 +105,22 @@ $DefaultConfig = [ordered]@{
     probeTimeoutMs   = 2000   # таймаут одного запроса
     autoSwitch       = $true  # главный выключатель авто-переключения
     injectDomains    = $true  # подсаживать extraDomains в zapret (list-general-user.txt) при старте
-    telegramProbe    = $true  # проверять Telegram-домен (только инфо)
+    telegramProbe    = $true  # проверять Telegram-канал (kws1/kws2 из настроек TgWsProxy, только инфо)
     telegramSwitch   = $false # переключать стратегию из-за Telegram (по умолч. ВЫКЛ — чтобы не ломать YouTube)
+    telegramAuto     = $true  # авто-брать CF-домены из TgWsProxy (config.json), добавлять в zapret и проверять их
+    tgwsConfigPath   = ''     # путь к config.json TgWsProxy (пусто = %APPDATA%\TgWsProxy\config.json)
+    tgwsSyncSec      = 30     # как часто перечитывать конфиг TgWsProxy (сек) — переживает обновления/смену домена
     browserListen    = $true  # слушать реальные ошибки из расширения браузера (127.0.0.1)
     browserPort      = 8787   # порт приёмника расширения
     disorderVariants = @('1,midsld-1','1,sld+2,midsld+2,endhost-3','1,midsld','1,midsld+1,sld')  # вариации позиции multidisorder (пусто = не подменять). "Без disorder" (оригинал стратегии) добавляется автоматически как ещё один вариант в рейтинге.
-    extraDomains     = @('modesthate.dpdns.org')  # домены TgWsProxy/прочего для zapret и проверки
+    extraDomains     = @()    # доп. домены для zapret (TgWsProxy подхватывается автоматически при telegramAuto:true)
+    stickyMinutes        = 10    # стратегия, проработавшая столько минут, не меняется из-за медленных проб/задержки
+    cooldownMinutes      = 5     # не возвращаться к стратегии, упавшей менее N минут назад (0 = выключить)
+    browserFailConfirm   = 2     # сколько ошибок потока подряд от расширения нужно для быстрого свитча (антидребезг)
+    browserFailWindowSec = 5     # окно (сек), в которое должны уложиться ошибки для подтверждения FAIL
+    browserStallConfirmSec = 8   # если одна ошибка потока и OK не приходит столько секунд — считаем поток зависшим (0 = выкл)
+    browserStabilizeSec  = 15    # после свитча игнорировать ошибки браузера: старые соединения рвутся при рестарте winws
+    browserOkFreshSec    = 6     # сколько секунд OK от браузера считается свежим (пока идут сегменты — не свитчим по задержке)
 }
 
 if (Test-Path -LiteralPath $CfgFile) {
@@ -137,6 +148,93 @@ if (Test-Path -LiteralPath $ExtraDomainsFile) {
         Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') } |
         ForEach-Object { $_.Trim() }
     if ($extra) { $Cfg.extraDomains = @(@($Cfg.extraDomains) + @($extra) | Select-Object -Unique) }
+}
+
+# Сохранить одно значение в AutoSwitch.config.json (для галочек в трее).
+# Остальные ключи и массивы не теряем: читаем текущий JSON, меняем только нужное поле.
+function Save-ConfigKey {
+    param([string]$Key, $Value)
+    try {
+        $j = $null
+        if (Test-Path -LiteralPath $CfgFile) {
+            $j = Get-Content -LiteralPath $CfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+        if (-not $j) { $j = New-Object psobject }
+        if ($j.PSObject.Properties.Name -contains $Key) { $j.$Key = $Value }
+        else { $j | Add-Member -NotePropertyName $Key -NotePropertyValue $Value -Force }
+        $j | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $CfgFile -Encoding UTF8
+    } catch {
+        Write-Log ('Не удалось сохранить {0} в конфиг: {1}' -f $Key, $_.Exception.Message) 'DarkYellow'
+    }
+}
+
+# ---------- автозапуск с Windows (Планировщик задач + запасной ярлык) ----------
+$script:AutostartTaskName = 'AutoSwitch'
+function Get-AutostartShortcutPath {
+    return (Join-Path ([Environment]::GetFolderPath('Startup')) 'AutoSwitch.lnk')
+}
+
+function Test-AutoSwitchAutostart {
+    try {
+        $task = Get-ScheduledTask -TaskName $script:AutostartTaskName -ErrorAction SilentlyContinue
+        if ($task -and $task.State -ne 'Disabled') { return $true }
+    } catch {}
+    return (Test-Path -LiteralPath (Get-AutostartShortcutPath))
+}
+
+# Возвращает 'task' (Планировщик), 'shortcut' (ярлык в автозагрузке) или $null (ошибка).
+function Register-AutoSwitchAutostart {
+    $exePath = Join-Path $DpiRoot 'AutoSwitch.exe'
+    $useExe  = Test-Path -LiteralPath $exePath
+    # Если рядом лежит AutoSwitch.exe (нативный лаунчер) — автозапуск ставим через него:
+    # его манифест сам просит права администратора один раз, без лишних окон/вложенных powershell.
+    # Если exe нет — используем старый способ (powershell.exe -File ...).
+    $taskExe  = if ($useExe) { $exePath } else { 'powershell.exe' }
+    $taskArgs = if ($useExe) { '' } else { '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"' }
+    try {
+        $action    = if ($taskArgs) { New-ScheduledTaskAction -Execute $taskExe -Argument $taskArgs -WorkingDirectory $DpiRoot }
+                     else            { New-ScheduledTaskAction -Execute $taskExe -WorkingDirectory $DpiRoot }
+        $trigger   = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
+        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $script:AutostartTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+        # Убираем старый ярлык, чтобы не было двух автозапусков.
+        $oldLnk = Get-AutostartShortcutPath
+        if (Test-Path -LiteralPath $oldLnk) { Remove-Item -LiteralPath $oldLnk -Force -ErrorAction SilentlyContinue }
+        return 'task'
+    } catch {
+        try {
+            $lnk = Get-AutostartShortcutPath
+            $ws  = New-Object -ComObject WScript.Shell
+            $sc  = $ws.CreateShortcut($lnk)
+            $sc.TargetPath = $taskExe
+            $sc.Arguments  = $taskArgs
+            $sc.WorkingDirectory = $DpiRoot
+            $sc.WindowStyle = 7
+            $sc.Description = 'AutoSwitch (zapret)'
+            $sc.Save()
+            return 'shortcut'
+        } catch { return $null }
+    }
+}
+
+# Возвращает $true, если что-то удалили (задачу или ярлык).
+function Unregister-AutoSwitchAutostart {
+    $removed = $false
+    try {
+        if (Get-ScheduledTask -TaskName $script:AutostartTaskName -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName $script:AutostartTaskName -Confirm:$false -ErrorAction Stop
+            $removed = $true
+        }
+    } catch {}
+    try {
+        $lnk = Get-AutostartShortcutPath
+        if (Test-Path -LiteralPath $lnk) {
+            Remove-Item -LiteralPath $lnk -Force -ErrorAction Stop
+            $removed = $true
+        }
+    } catch {}
+    return $removed
 }
 
 # ---------- резолв папки zapret ----------
@@ -218,47 +316,24 @@ if (-not $isAdmin) {
     exit
 }
 
-# ---------- автозапуск ----------
+# ---------- автозапуск (CLI) ----------
 if ($InstallAutostart -or $UninstallAutostart) {
-    $taskName = 'AutoSwitch'
-    # Если рядом лежит AutoSwitch.exe (нативный лаунчер) — автозапуск ставим через него:
-    # его манифест сам просит права администратора один раз, без лишних окон/вложенных powershell.
-    # Если exe нет — используем старый способ (powershell.exe -File ...).
-    $exePath = Join-Path $DpiRoot 'AutoSwitch.exe'
-    $useExe  = Test-Path -LiteralPath $exePath
-    $taskExe  = if ($useExe) { $exePath } else { 'powershell.exe' }
-    $taskArgs = if ($useExe) { '' } else { '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"' }
     if ($UninstallAutostart) {
-        try {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
-            Write-Host 'Автозапуск (Планировщик) удалён.' -ForegroundColor Green
-        } catch {
-            $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'AutoSwitch.lnk'
-            if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force; Write-Host 'Автозапуск (ярлык) удалён.' -ForegroundColor Green }
-            else { Write-Host 'Автозапуск не был установлен.' -ForegroundColor Yellow }
+        if (Unregister-AutoSwitchAutostart) {
+            Write-Host 'Автозапуск удалён (Планировщик/ярлык в автозагрузке).' -ForegroundColor Green
+        } else {
+            Write-Host 'Автозапуск не был установлен.' -ForegroundColor Yellow
         }
         exit
     }
-    try {
-        $action    = if ($taskArgs) { New-ScheduledTaskAction -Execute $taskExe -Argument $taskArgs -WorkingDirectory $DpiRoot }
-                     else            { New-ScheduledTaskAction -Execute $taskExe -WorkingDirectory $DpiRoot }
-        $trigger   = New-ScheduledTaskTrigger -AtLogOn
-        $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
-        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    $mode = Register-AutoSwitchAutostart
+    if ($mode -eq 'task') {
         Write-Host 'Автозапуск установлен (Планировщик: при входе в Windows, скрыто, без UAC).' -ForegroundColor Green
-    } catch {
-        Write-Host ('Планировщик недоступен (' + $_.Exception.Message + '). Делаю ярлык в автозагрузке...') -ForegroundColor DarkYellow
-        $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'AutoSwitch.lnk'
-        $ws  = New-Object -ComObject WScript.Shell
-        $sc  = $ws.CreateShortcut($lnk)
-        $sc.TargetPath = $taskExe
-        $sc.Arguments  = $taskArgs
-        $sc.WorkingDirectory = $DpiRoot
-        $sc.WindowStyle = 7
-        $sc.Description = 'AutoSwitch (zapret)'
-        $sc.Save()
-        Write-Host ('Автозапуск установлен (ярлык): ' + $lnk) -ForegroundColor Green
+    } elseif ($mode -eq 'shortcut') {
+        Write-Host 'Автозапуск установлен (ярлык в автозагрузке).' -ForegroundColor Green
+    } else {
+        Write-Host 'Не удалось установить автозапуск.' -ForegroundColor Red
+        exit 1
     }
     exit
 }
@@ -325,6 +400,7 @@ $GF = Get-GameFilter
 # ---------- статистика и адаптивный рейтинг стратегий ----------
 $StatsFile = Join-Path $DpiRoot 'AutoSwitch.stats.json'
 $script:Stats = @{}
+$script:Cooldown = @{}   # strategyName -> unix-время, до которого не возвращаемся после сбоя (только в памяти)
 
 function Load-Stats {
     if (Test-Path -LiteralPath $StatsFile) {
@@ -379,7 +455,9 @@ function Update-StrategyScore {
     if ($Failed) {
         $st.Fails++
         # Штраф за сбой, но если стратегия продержалась долго — штраф меньше
-        $penalty = if ($DurationSec -gt 300) { 10.0 } elseif ($DurationSec -gt 60) { 20.0 } else { 35.0 }
+        # Чем дольше стратегия реально проработала до сбоя, тем меньше штраф:
+        # час+ почти не наказываем, а случайный сбой на 5-й секунде — сильно.
+        $penalty = if ($DurationSec -ge 3600) { 3.0 } elseif ($DurationSec -ge 1800) { 5.0 } elseif ($DurationSec -ge 600) { 8.0 } elseif ($DurationSec -ge 120) { 15.0 } elseif ($DurationSec -ge 30) { 25.0 } else { 35.0 }
         $st.Score = [math]::Max(5.0, $st.Score - $penalty)
     } else {
         $st.SuccessSeconds += $DurationSec
@@ -400,11 +478,20 @@ function Get-BestVariantIndex {
     $variants = $Cfg.disorderVariants
     if (-not $variants -or $variants.Count -eq 0) { return -1 }
     $noOverrideIdx = $variants.Count
-    $best = $noOverrideIdx; $bestScore = -1.0
+    $best = $noOverrideIdx; $bestScore = -1.0; $bestSucc = -1.0; $bestFails = [int]::MaxValue
     for ($i = 0; $i -le $noOverrideIdx; $i++) {
         $key = ('{0}|v{1}' -f $StrategyName, $i)
-        $sc = if ($script:Stats.ContainsKey($key)) { [double]$script:Stats[$key].Score } else { 100.0 }
-        if ($sc -gt $bestScore) { $bestScore = $sc; $best = $i }
+        if ($script:Stats.ContainsKey($key)) {
+            $st = $script:Stats[$key]
+            $sc = [double]$st.Score; $succ = [double]$st.SuccessSeconds; $fl = [int]$st.Fails
+        } else {
+            $sc = 100.0; $succ = 0.0; $fl = 0
+        }
+        if (($sc -gt $bestScore) -or
+            (($sc -eq $bestScore) -and (($succ -gt $bestSucc) -or
+            (($succ -eq $bestSucc) -and ($fl -lt $bestFails))))) {
+            $bestScore = $sc; $bestSucc = $succ; $bestFails = $fl; $best = $i
+        }
     }
     return $best
 }
@@ -428,34 +515,253 @@ function Get-VariantLogText {
     return ' | disorder: оригинал (без подмены)'
 }
 
+# Применить лучшую вариацию disorder для стратегии (обновляет activeVariantIdx/variantOverride).
+function Set-ActiveVariant {
+    param([string]$StrategyName)
+    $vi = Get-BestVariantIndex -StrategyName $StrategyName
+    $script:activeVariantIdx = $vi
+    $script:variantOverride = Get-VariantOverrideString -VariantIdx $vi
+}
+
+# Запретить возврат к стратегии на cooldownMinutes после сбоя (анти-пинг-понг).
+function Set-StrategyCooldown {
+    param([string]$StrategyName)
+    $mins = [double]$Cfg.cooldownMinutes
+    if ($mins -gt 0 -and $StrategyName) {
+        $script:Cooldown[$StrategyName] = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + [long]($mins * 60)
+    }
+}
+
+# Сбросить счётчики/гистерезис после запуска новой стратегии (авто, ручной свитч, смерть winws).
+function Reset-AfterSwitch {
+    param([pscustomobject]$Strategy, [string]$Why = 'switch')
+    $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $nowMs  = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $script:current = $Strategy
+    $script:strategyStartedAt = $nowSec
+    $script:lastRewardSec = $nowSec
+    $script:failStreak = 0; $script:slowStreak = 0; $script:tgStreak = 0
+    $script:grace = $Cfg.graceCycles
+    $script:hist.Clear()
+    $script:lastSlowIgnoreLog = 0
+    # После рестарта winws старые соединения браузера ещё могут падать — не считаем их сигналом к свитчу.
+    $script:browserSuppressUntil = $nowMs + [long]([double]$Cfg.browserStabilizeSec * 1000)
+    if ($script:bstate) {
+        $script:bstate.failChain = 0
+        $script:bstate.failChainStart = 0
+        $script:bstate.failTimes = @()
+        $script:bstate.lastFailTs = 0
+        $script:bstate.suppressUntil = $script:browserSuppressUntil
+        if ($script:bstate.status -eq 'FAIL') { $script:bstate.status = 'IDLE' }
+    }
+    $nameList = @($strategies | ForEach-Object { $_.Name })
+    $script:idxCur = [array]::IndexOf($nameList, $Strategy.Name)
+    Set-TrayText ('[' + $Why + '] ' + $Strategy.Name)
+}
+
+function Get-StrategyRankInfo {
+    param([string]$StrategyName)
+    if ($script:Stats.ContainsKey($StrategyName)) {
+        $s = $script:Stats[$StrategyName]
+        return [pscustomobject]@{
+            Score      = [double]$s.Score
+            SuccessSec = [double]$s.SuccessSeconds
+            Fails      = [int]$s.Fails
+            LastUsed   = [string]$s.LastUsed
+        }
+    }
+    return [pscustomobject]@{ Score = 100.0; SuccessSec = 0.0; Fails = 0; LastUsed = '' }
+}
+
 function Get-NextBestStrategy {
     param([pscustomobject]$CurrentStrategy, [array]$AllStrategies)
-    if (-not $Cfg.autoRanking -or $AllStrategies.Count -le 1) {
-        $idx = [array]::IndexOf(($AllStrategies | ForEach-Object { $_.Name }), $CurrentStrategy.Name)
-        return $AllStrategies[($idx + 1) % $AllStrategies.Count]
+    if (-not $AllStrategies -or $AllStrategies.Count -eq 0) { return $CurrentStrategy }
+    if ($AllStrategies.Count -eq 1) { return $AllStrategies[0] }
+    $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $cooldownOn = ([double]$Cfg.cooldownMinutes -gt 0)
+
+    if (-not $Cfg.autoRanking) {
+        $names = @($AllStrategies | ForEach-Object { $_.Name })
+        $idx = [array]::IndexOf($names, $CurrentStrategy.Name)
+        $ordered = @()
+        for ($off = 1; $off -lt $AllStrategies.Count; $off++) {
+            $ordered += $AllStrategies[($idx + $off) % $AllStrategies.Count]
+        }
+        $free = @($ordered | Where-Object { -not $cooldownOn -or -not $script:Cooldown.ContainsKey($_.Name) -or [long]$script:Cooldown[$_.Name] -le $nowSec })
+        if ($free.Count -gt 0) { return $free[0] }
+        return $ordered[0]
     }
-    # Сортируем все кроме текущей по Score (по убыванию)
-    $candidates = $AllStrategies | Where-Object { $_.Name -ne $CurrentStrategy.Name }
-    $sorted = $candidates | Sort-Object -Descending {
-        if ($script:Stats.ContainsKey($_.Name)) { [double]$script:Stats[$_.Name].Score } else { 100.0 }
+
+    $cands = @($AllStrategies | Where-Object { $_.Name -ne $CurrentStrategy.Name } | ForEach-Object {
+        $ri = Get-StrategyRankInfo -StrategyName $_.Name
+        $coolTill = if ($cooldownOn -and $script:Cooldown.ContainsKey($_.Name)) { [long]$script:Cooldown[$_.Name] } else { [long]0 }
+        [pscustomobject]@{
+            Strategy    = $_
+            Score       = $ri.Score
+            SuccessSec  = $ri.SuccessSec
+            LastUsed    = $ri.LastUsed
+            CoolingTill = $coolTill
+            IsCooling   = ($coolTill -gt $nowSec)
+        }
+    })
+    if (-not $cands -or $cands.Count -eq 0) { return $CurrentStrategy }
+
+    $free = @($cands | Where-Object { -not $_.IsCooling })
+    if ($free.Count -gt 0) {
+        # При равном Score выбираем более проверенную (больше SuccessSeconds), затем давно не использованную.
+        $sortedFree = $free | Sort-Object `
+            @{Expression = { $_.Score }; Descending = $true }, `
+            @{Expression = { $_.SuccessSec }; Descending = $true }, `
+            @{Expression = { $_.LastUsed }; Descending = $false }, `
+            @{Expression = { $_.Strategy.Name }; Descending = $false }
+        return ($sortedFree | Select-Object -First 1).Strategy
     }
-    return $sorted[0]
+
+    # Все кандидаты на кулдауне — берём того, у кого он закончится раньше (дольше всех не пробовали после сбоя).
+    $sortedCool = $cands | Sort-Object `
+        @{Expression = { $_.CoolingTill }; Descending = $false }, `
+        @{Expression = { $_.Score }; Descending = $true }, `
+        @{Expression = { $_.Strategy.Name }; Descending = $false }
+    return ($sortedCool | Select-Object -First 1).Strategy
+}
+
+# ---------- Telegram / TgWsProxy ----------
+# TgWsProxy (Flowseal/tg-ws-proxy) берёт CF-домены из %APPDATA%\TgWsProxy\config.json
+# и ходит на kws{dc}.<домен> (apex-домен может вообще не иметь A-записи).
+# AutoSwitch сам читает этот конфиг, добавляет домены в zapret (--hostlist понимает
+# поддомены) и проверяет реальные kws-хосты. Переживает обновления и TgWsProxy, и zapret.
+$script:Tgws = $null
+$script:TgwsSignature = '<init>'
+$script:TgwsZapretDomains = @()
+$script:TgwsProbeUrls = @()
+$script:lastTgwsSync = [long]0
+
+function Get-TgwsConfigPath {
+    $p = [string]$Cfg.tgwsConfigPath
+    if (-not $p -or -not $p.Trim()) { $p = Join-Path $env:APPDATA 'TgWsProxy\config.json' }
+    return $p
+}
+
+function Read-TgwsInfo {
+    if (-not $Cfg.telegramAuto) { return $null }
+    $p = Get-TgwsConfigPath
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    try {
+        $j = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
+        $userDomains = @()
+        if ($j.cfproxy_user_domain_enabled -ne $false) {
+            foreach ($d in @($j.cfproxy_user_domain)) {
+                $dd = ("$d").Trim().TrimEnd('.')
+                if ($dd) { $userDomains += $dd }
+            }
+        }
+        $workerDomains = @()
+        if ($j.cfproxy_worker_enabled -eq $true) {
+            foreach ($d in @($j.cfproxy_worker_domain)) {
+                $dd = ("$d").Trim().TrimEnd('.')
+                if ($dd) { $workerDomains += $dd }
+            }
+        }
+        $userDomains = @($userDomains | Select-Object -Unique)
+        $workerDomains = @($workerDomains | Select-Object -Unique)
+        $zapretDomains = @(@($userDomains) + @($workerDomains) | Where-Object { $_ } | Select-Object -Unique)
+        $probeUrls = @()
+        foreach ($d in $userDomains) {
+            # CfProxy использует kws{dc}.<domain> (kws2 для DC2 и т.д.); apex обычно без A-записи.
+            $probeUrls += ('https://kws1.{0}/' -f $d)
+            $probeUrls += ('https://kws2.{0}/' -f $d)
+        }
+        foreach ($d in $workerDomains) { $probeUrls += ('https://{0}/' -f $d) }
+        $probeUrls = @($probeUrls | Select-Object -Unique)
+        return [pscustomobject]@{
+            ConfigPath    = $p
+            UserDomains   = $userDomains
+            WorkerDomains = $workerDomains
+            ZapretDomains = $zapretDomains
+            ProbeUrls     = $probeUrls
+            Port          = [int]$j.port
+            CfProxy       = ($j.cfproxy -ne $false)
+            H2On          = ($j.h2 -ne $false)
+            NoSecure      = ($j.no_secure -eq $true)
+        }
+    } catch { return $null }
+}
+
+function Update-ProbeTargets {
+    $list = @(
+        [pscustomobject]@{ Url = 'https://www.youtube.com/generate_204';              AnyCode = $false }
+        [pscustomobject]@{ Url = 'https://redirector.googlevideo.com/generate_204';   AnyCode = $false }
+    )
+    if ($Cfg.telegramProbe -and $Cfg.telegramAuto) {
+        foreach ($u in @($script:TgwsProbeUrls)) {
+            if ($u) { $list += [pscustomobject]@{ Url = [string]$u; AnyCode = $true } }
+        }
+    }
+    $script:ProbeTargets = @($list)
+}
+
+function Sync-TgwsIntegration {
+    param([switch]$Force)
+    $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $every = [math]::Max(5, [int]$Cfg.tgwsSyncSec)
+    if (-not $Force -and (($nowSec - $script:lastTgwsSync) -lt $every)) { return $false }
+    $script:lastTgwsSync = $nowSec
+
+    $cfgPath = Get-TgwsConfigPath
+    $info = Read-TgwsInfo
+    if ($Cfg.telegramAuto -and -not $info -and $script:Tgws -and (Test-Path -LiteralPath $cfgPath)) {
+        return $false   # конфиг временно не читается (обновление/блокировка) — оставляем прошлые данные
+    }
+
+    $newSig = if ($info) {
+        (@($info.ZapretDomains) -join ',') + '|' + (@($info.ProbeUrls) -join ',') + '|' + $info.Port + '|' + $info.CfProxy + '|' + $info.H2On + '|' + $info.NoSecure
+    } else { '' }
+    if ($newSig -eq $script:TgwsSignature) { return $false }
+
+    $script:Tgws = $info
+    $script:TgwsSignature = $newSig
+    $script:TgwsZapretDomains = if ($info) { @($info.ZapretDomains) } else { @() }
+    $script:TgwsProbeUrls = if ($info -and $Cfg.telegramProbe) { @($info.ProbeUrls) } else { @() }
+    Update-ProbeTargets
+
+    if ($info) {
+        $allDom = @(@($info.UserDomains) + @($info.WorkerDomains) | Where-Object { $_ }) -join ', '
+        if ($allDom) {
+            $tlsTxt = if ($info.NoSecure) { 'выкл (HTTP)' } else { 'вкл' }
+            Write-Log ('TgWsProxy: домены [{0}] | в zapret: [{1}] | порт {2} | H2={3} | TLS CF={4}' -f $allDom, (@($info.ZapretDomains) -join ', '), $info.Port, $info.H2On, $tlsTxt) 'Cyan'
+        } else {
+            Write-Log 'TgWsProxy: в конфиге не выбрано ни одного CF-домена' 'DarkYellow'
+        }
+    } else {
+        Write-Log 'TgWsProxy: конфиг не найден или авто-режим выключен' 'DarkGray'
+    }
+    return $true
 }
 
 # ---------- подсадка доменов в zapret (универсально, переживает обновления) ----------
-# Каждый запуск доливает extraDomains в lists\list-general-user.txt, если их там нет.
-# Этот файл winws читает как --hostlist, поэтому домен получает desync.
-# При обновлении zapret (новая папка версии) AutoSwitch снова всё добавит.
+# Доливает extraDomains (ручные + авто из TgWsProxy) в lists\list-general-user.txt, если их там нет.
+# Этот файл winws читает как --hostlist (поддомены учитываются автоматически), и перечитывает
+# при изменении файла. При обновлении zapret (новая папка версии) AutoSwitch снова всё добавит.
 function Add-ExtraDomains {
     if (-not $Cfg.injectDomains) { return }
-    if (-not $Cfg.extraDomains -or $Cfg.extraDomains.Count -eq 0) { return }
+    $domains = @()
+    foreach ($d in @($Cfg.extraDomains)) {
+        $dd = ("$d").Trim()
+        if ($dd) { $domains += $dd }
+    }
+    foreach ($d in @($script:TgwsZapretDomains)) {
+        $dd = ("$d").Trim()
+        if ($dd) { $domains += $dd }
+    }
+    $domains = @($domains | Select-Object -Unique)
+    if ($domains.Count -eq 0) { return }
     $userList = Join-Path $LISTS 'list-general-user.txt'
     if (-not (Test-Path -LiteralPath $LISTS)) { New-Item -ItemType Directory -Path $LISTS -Force | Out-Null }
     if (-not (Test-Path -LiteralPath $userList)) { Set-Content -LiteralPath $userList -Value '# user domains' -Encoding UTF8 }
     $existing = @{}
     foreach ($ln in Get-Content -LiteralPath $userList) { $existing[$ln.Trim().ToLower()] = $true }
     $added = @()
-    foreach ($d in $Cfg.extraDomains) {
+    foreach ($d in $domains) {
         $dd = "$d".Trim()
         if ($dd -and -not $existing.ContainsKey($dd.ToLower())) {
             Add-Content -LiteralPath $userList -Value $dd -Encoding UTF8
@@ -575,19 +881,22 @@ function Stop-Winws {
 
 function Start-Strategy {
     param([pscustomobject]$Strategy)
-    $args = Get-WinwsArgs -BatPath $Strategy.Path
-    if ($Verbose) { Write-Log ("ARGS: " + $args) 'DarkGray' }
+    $winwsArgs = Get-WinwsArgs -BatPath $Strategy.Path
+    if ($Verbose) { Write-Log ("ARGS: " + $winwsArgs) 'DarkGray' }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName         = $Winws
-    $psi.Arguments        = $args
+    $psi.Arguments        = $winwsArgs
     $psi.WorkingDirectory = $Bin
     $psi.UseShellExecute  = $true
     $psi.WindowStyle      = 'Minimized'
     [void][System.Diagnostics.Process]::Start($psi)
-    # ждём, пока winws поднимется
+    # ждём, пока winws поднимется и не умрёт сразу (кривые аргументы/порт)
     $t = [Diagnostics.Stopwatch]::StartNew()
     while ($t.ElapsedMilliseconds -lt 5000) {
-        if (Get-Process -Name $script:WinwsProc -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 400; return $true }
+        if (Get-Process -Name $script:WinwsProc -ErrorAction SilentlyContinue) {
+            Start-Sleep -Milliseconds 600
+            return [bool](Get-Process -Name $script:WinwsProc -ErrorAction SilentlyContinue)
+        }
         Start-Sleep -Milliseconds 200
     }
     return $false
@@ -627,22 +936,17 @@ $ProbeScript = {
     }
 }
 
-# цели: [0]=YouTube (generate_204), [1]=Google/i.ytimg CDN (i.ytimg.com/vi_webp/...)
-# далее — домены TgWsProxy (любой ответ)
-$ProbeTargets = @(
-    [pscustomobject]@{ Url = 'https://www.youtube.com/generate_204'; AnyCode = $false }
-    [pscustomobject]@{ Url = 'https://i.ytimg.com/generate_204';     AnyCode = $true }
+# цели: [0]=YouTube (generate_204), [1]=видео-канал GoogleVideo (redirector.googlevideo.com/generate_204)
+# (именно этот канал отваливается с ERR_CONNECTION_RESET / 403 / TIMED_OUT, i.ytimg — лишь картинки)
+# Telegram-цели (kws1/kws2 из TgWsProxy) добавляются/обновляются в Update-ProbeTargets.
+$script:ProbeTargets = @(
+    [pscustomobject]@{ Url = 'https://www.youtube.com/generate_204';              AnyCode = $false }
+    [pscustomobject]@{ Url = 'https://redirector.googlevideo.com/generate_204';   AnyCode = $false }
 )
-if ($Cfg.telegramProbe -and $Cfg.extraDomains) {
-    foreach ($d in $Cfg.extraDomains) {
-        if ("$d".Trim()) {
-            $ProbeTargets += [pscustomobject]@{ Url = ('https://' + "$d".Trim() + '/'); AnyCode = $true }
-        }
-    }
-}
 
 # пул runspace'ов создаём один раз и переиспользуем (это и есть "мультипоток")
-$Pool = [runspacefactory]::CreateRunspacePool(1, $ProbeTargets.Count + 3)
+# запас потоков с запасом: набор целей может вырасти после синхронизации TgWsProxy
+$Pool = [runspacefactory]::CreateRunspacePool(1, 16)
 $Pool.Open()
 
 # базовая проверка "интернет вообще есть" (TCP до 1.1.1.1, не блокируется)
@@ -662,12 +966,14 @@ function Invoke-Probes {
         $ps.RunspacePool = $Pool
         $jobs += [pscustomobject]@{ ps = $ps; handle = $ps.BeginInvoke() }
     }
+    # Общий дедлайн на весь раунд, чтобы зависшая проба не растягивала цикл и не подвешивала трей.
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($Cfg.probeTimeoutMs + 800)
     $res = foreach ($j in $jobs) {
         try {
             $r = $null
-            # Даем таймаут на извлечение, чтобы не зависнуть в UI потоке
             $waitH = $j.handle.AsyncWaitHandle
-            if ($waitH.WaitOne($Cfg.probeTimeoutMs + 500)) {
+            $remainMs = [int][math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            if ($waitH.WaitOne($remainMs)) {
                 $r = $j.ps.EndInvoke($j.handle)
             }
             if (-not $r) {
@@ -696,7 +1002,17 @@ function Get-Health {
     # Считаем 'slow' только если есть реальный обвал (> slowThresholdMs), 
     # чтобы не рвать буфер на вполне нормальных 600-800мс
     $slow = $ok -and ($lat -gt $Cfg.slowThresholdMs)
-    $tg = if ($r.Count -ge 3) { $r[2] } else { $null }
+    # Telegram: целей может быть несколько (kws1/kws2/worker). Канал считается живым,
+    # если отвечает хотя бы один из них (HTTP-код любой — важен сам факт прохождения TLS/DPI).
+    $tg = $null
+    if ($r.Count -ge 3) {
+        $tgParts = @($r[2..($r.Count - 1)])
+        $tgOkParts = @($tgParts | Where-Object { $_.ok })
+        $tgOk = ($tgOkParts.Count -gt 0)
+        $tgSrc = if ($tgOk) { $tgOkParts } else { $tgParts }
+        $tgMs = [math]::Round((($tgSrc | Measure-Object -Property ms -Average).Average))
+        $tg = [pscustomobject]@{ ok = $tgOk; ms = $tgMs; code = $tgParts[0].code }
+    }
     return [pscustomobject]@{ ok = $ok; slow = $slow; lat = $lat; yt = $yt; gv = $gv; tg = $tg }
 }
 
@@ -737,6 +1053,7 @@ Write-Log '===================================================' 'DarkGray'
 Write-Log ('AutoSwitch v{0} запущен. Стратегий найдено: {1}' -f $AutoSwitchVersion, $strategies.Count) 'Cyan'
 Write-Log ('Папка: {0}' -f $Root) 'DarkGray'
 Write-Log ('Интервал проверки: {0}с | порог медленно: {1}мс | авто-свитч: {2}' -f $Cfg.probeIntervalSec, $Cfg.slowThresholdMs, $Cfg.autoSwitch) 'DarkGray'
+Write-Log ('Защита от дребезга: sticky={0}м | cooldown={1}м | браузер: FAIL x{2} за {3}с или простой {4}с, пауза после свитча {5}с | свежий OK {6}с' -f $Cfg.stickyMinutes, $Cfg.cooldownMinutes, $Cfg.browserFailConfirm, $Cfg.browserFailWindowSec, $Cfg.browserStallConfirmSec, $Cfg.browserStabilizeSec, $Cfg.browserOkFreshSec) 'DarkGray'
 Write-Log '===================================================' 'DarkGray'
 
 # выбор стартовой стратегии
@@ -748,19 +1065,27 @@ if ($Cfg.benchmark) {
     $current = $strategies | Where-Object { $_.Name -eq $Cfg.startStrategy } | Select-Object -First 1
 } elseif ($Cfg.autoRanking -and $script:Stats.Count -gt 0) {
     # Берем стратегию с наивысшим накопленным рейтингом
-    $sorted = $strategies | Sort-Object -Descending {
-        if ($script:Stats.ContainsKey($_.Name)) { [double]$script:Stats[$_.Name].Score } else { 100.0 }
-    }
-    $current = $sorted[0]
+    # (при равенстве — более проверенную по SuccessSeconds, затем давно не использованную)
+    $curCands = @($strategies | ForEach-Object {
+        $ri = Get-StrategyRankInfo -StrategyName $_.Name
+        [pscustomobject]@{ Strategy = $_; Score = $ri.Score; SuccessSec = $ri.SuccessSec; LastUsed = $ri.LastUsed }
+    })
+    $sortedCur = $curCands | Sort-Object `
+        @{Expression = { $_.Score }; Descending = $true }, `
+        @{Expression = { $_.SuccessSec }; Descending = $true }, `
+        @{Expression = { $_.LastUsed }; Descending = $false }, `
+        @{Expression = { $_.Strategy.Name }; Descending = $false }
+    $current = ($sortedCur | Select-Object -First 1).Strategy
 }
 if (-not $current) { $current = $strategies[0] }
 
 # выбираем лучшую вариацию disorder для стартовой стратегии
 $script:variantOverride = $null
 $script:activeVariantIdx = -1
-$vi = Get-BestVariantIndex -StrategyName $current.Name
-if ($vi -ge 0) { $script:activeVariantIdx = $vi; $script:variantOverride = Get-VariantOverrideString -VariantIdx $vi }
+Set-ActiveVariant -StrategyName $current.Name
 
+# Telegram/TgWsProxy: подхватить CF-домены из его конфига и добавить в zapret (до старта winws)
+Sync-TgwsIntegration -Force | Out-Null
 Add-ExtraDomains
 
 Stop-Winws
@@ -779,7 +1104,10 @@ $script:tgStreak   = 0
 $script:grace      = $Cfg.graceCycles
 $script:hist       = New-Object System.Collections.ArrayList
 $script:current    = $current
-$script:strategyStartedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$script:strategyStartedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()   # реальное время старта стратегии (не сбрасывается при начислении бонуса!)
+$script:lastRewardSec      = $script:strategyStartedAt
+$script:lastSlowIgnoreLog  = 0
+$script:browserSuppressUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + [long]([double]$Cfg.browserStabilizeSec * 1000)
 $nameList          = @($strategies | ForEach-Object { $_.Name })
 $script:idxCur     = [array]::IndexOf($nameList, $current.Name)
 $script:ni         = $null
@@ -796,21 +1124,39 @@ function Set-TrayText {
 }
 
 function Do-Cycle {
+    # TgWsProxy мог обновиться/сменить домен — периодически перечитываем его конфиг (не чаще tgwsSyncSec).
+    # winws сам перечитывает list-general-user.txt при изменении файла, рестарт не нужен.
+    if (Sync-TgwsIntegration) { Add-ExtraDomains }
+
     # winws умер сам по себе (проверяем $script:WinwsProc, т.е. winws2 для Запрета 2)
     if (-not (Get-Process -Name $script:WinwsProc -ErrorAction SilentlyContinue)) {
         $script:winwsDeaths++
         if ($script:winwsDeaths -ge 3) {
-            # стратегия не держит winws — переходим к следующей, а не зацикливаемся
-            $script:idxCur = ($script:idxCur + 1) % $strategies.Count
-            $next = $strategies[$script:idxCur]
-            Write-Log ('winws не держится на {0} — перехожу на {1}' -f $script:current.Name, $next.Name) 'Magenta'
-            Stop-Winws
-            if (Start-Strategy -Strategy $next) { $script:current = $next }
+            # стратегия не держит winws — переходим к следующей по рейтингу, а не зацикливаемся
+            Write-Log ('winws не держится на {0} — перехожу на другую стратегию' -f $script:current.Name) 'Magenta'
+            Set-StrategyCooldown -StrategyName $script:current.Name
+            $next = Get-NextBestStrategy -CurrentStrategy $script:current -AllStrategies $strategies
+            $started = $false
+            $tries = 0
+            while (-not $started -and $tries -lt $strategies.Count) {
+                $tries++
+                Stop-Winws
+                Set-ActiveVariant -StrategyName $next.Name
+                if (Start-Strategy -Strategy $next) {
+                    $started = $true
+                } else {
+                    Write-Log ('Не удалось запустить {0}, пробую следующую' -f $next.Name) 'Red'
+                    Set-StrategyCooldown -StrategyName $next.Name
+                    $next = Get-NextBestStrategy -CurrentStrategy $script:current -AllStrategies $strategies
+                }
+            }
             $script:winwsDeaths = 0
-            $script:failStreak = 0; $script:slowStreak = 0; $script:tgStreak = 0
-            $script:grace = $Cfg.graceCycles
-            $script:hist.Clear()
-            Set-TrayText ('[switch] ' + $script:current.Name)
+            if ($started) {
+                Reset-AfterSwitch -Strategy $next -Why 'switch'
+                Write-Log ('Теперь активна: {0}' -f $script:current.Name) 'Green'
+            } else {
+                Write-Log 'Не удалось запустить ни одну стратегию после падения winws' 'Red'
+            }
             return
         }
         Write-Log ('winws не запущен ({0}/3) — перезапускаю текущую' -f $script:winwsDeaths) 'DarkYellow'
@@ -840,15 +1186,48 @@ function Do-Cycle {
 
     $h = Get-Health
 
-    # реальный сигнал из браузера (расширение) — если в браузере сбой потока, форсируем свитч
+    # реальный сигнал из браузера (расширение).
+    # Антидребезг: одна ошибка (часто это оборванный seek/старый запрос) НЕ переключает стратегию;
+    # нужно browserFailConfirm ошибок подряд в пределах browserFailWindowSec.
+    # Сразу после свитча (browserStabilizeSec) ошибки старых соединений игнорируются.
     $bs = $script:bstate
     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $browserFresh = $bs -and $bs.lastTs -and (($nowMs - $bs.lastTs) -lt 4000)
-    $browserReportsFail = $browserFresh -and ($bs.status -eq 'FAIL')
-    if ($browserReportsFail) {
+    $browserOKFresh = $false
+    $browserFail = $false
+    $browserFailFast = $false
+    $browserFailChain = 0
+    $browserFailSpanMs = 0
+    $browserFailAgeMs = 0
+    $browserFailErr = ''
+    if ($bs) {
+        $okFresh = ([long]$bs.okTs -gt 0) -and (($nowMs - [long]$bs.okTs) -lt ([double]$Cfg.browserOkFreshSec * 1000))
+        $browserOKFresh = [bool]($okFresh -and ($bs.status -eq 'OK'))
+        $suppressed = ($nowMs -lt [long]$script:browserSuppressUntil)
+        if (-not $suppressed -and $bs.status -eq 'FAIL' -and ([long]$bs.lastFailTs -gt 0)) {
+            $browserFailChain = [int]$bs.failChain
+            $chainStart = [long]$bs.failChainStart
+            $browserFailSpanMs = [math]::Max(0, ([long]$bs.lastFailTs - $chainStart))
+            $browserFailAgeMs = [math]::Max(0, ($nowMs - $chainStart))
+            $needFails = [math]::Max(1, [int]$Cfg.browserFailConfirm)
+            $windowMs = [double]$Cfg.browserFailWindowSec * 1000
+            # Быстрый путь: 2+ ошибки подряд в пределах окна (антидребезг от одиночного сбоя).
+            $fastOk = (($nowMs - [long]$bs.lastFailTs) -lt [math]::Max(4000.0, $windowMs)) -and
+                      ($browserFailChain -ge $needFails) -and ($browserFailSpanMs -le $windowMs)
+            # Медленный путь: одна ошибка (например ERR_TIMED_OUT) и OK так и не пришёл — поток реально завис.
+            $stallMs = [double]$Cfg.browserStallConfirmSec * 1000
+            $stallOk = ($stallMs -gt 0) -and ($browserFailChain -ge 1) -and
+                       ($browserFailAgeMs -ge $stallMs) -and ($browserFailAgeMs -le ($stallMs + 15000))
+            if ($fastOk -or $stallOk) {
+                $browserFail = $true
+                $browserFailFast = [bool]$fastOk
+                $browserFailErr = [string]$bs.topErr
+            }
+        }
+    }
+    if ($browserFail) {
         $h.ok = $false; $h.slow = $false
     }
-    elseif ($browserFresh -and $bs.status -eq 'OK') {
+    elseif ($browserOKFresh) {
         # Если curl видит отвал (yt=False/gv=False), не даем старому OK маскировать реальный сбой
         if ($h.yt.ok -or $h.gv.ok) { $h.ok = $true; $h.slow = $false }
     }
@@ -860,14 +1239,16 @@ function Do-Cycle {
     }
     $avg = if ($script:hist.Count) { [math]::Round(($script:hist | Measure-Object -Average).Average) } else { $h.lat }
 
-    # Поощряем стратегию за каждые 30 секунд стабильной работы
+    # Поощряем стратегию за каждые 30 секунд стабильной работы.
+    # strategyStartedAt НЕ трогаем — это реальное время старта стратегии (нужно для sticky/штрафа).
     $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    if ($h.ok -and ($nowSec - $script:strategyStartedAt) -ge 30) {
-        Update-StrategyScore -StrategyName $script:current.Name -DurationSec 30 -Failed $false
+    if ($h.ok -and -not $h.slow -and ($nowSec - $script:lastRewardSec) -ge 30) {
+        $tickSec = [math]::Min(60, [math]::Max(30, $nowSec - $script:lastRewardSec))
+        Update-StrategyScore -StrategyName $script:current.Name -DurationSec $tickSec -Failed $false
         if ($script:activeVariantIdx -ge 0) {
-            Update-StrategyScore -Key ('{0}|v{1}' -f $script:current.Name, $script:activeVariantIdx) -DurationSec 30 -Failed $false
+            Update-StrategyScore -Key ('{0}|v{1}' -f $script:current.Name, $script:activeVariantIdx) -DurationSec $tickSec -Failed $false
         }
-        $script:strategyStartedAt = $nowSec
+        $script:lastRewardSec = $nowSec
     }
 
     $status = if ($h.ok -and -not $h.slow) { 'OK' } elseif ($h.ok -and $h.slow) { 'SLOW' } else { 'FAIL' }
@@ -878,9 +1259,23 @@ function Do-Cycle {
 
     if (-not $Cfg.autoSwitch) { return }
 
+    $uptimeSec = [math]::Max(0, $nowSec - $script:strategyStartedAt)
+    $sticky = ([double]$Cfg.stickyMinutes -gt 0) -and ($uptimeSec -ge ([double]$Cfg.stickyMinutes * 60))
+
     # накопление серий
     if (-not $h.ok) { $script:failStreak++; $script:slowStreak = 0 }
-    elseif ($h.slow) { $script:slowStreak++; $script:failStreak = 0 }
+    elseif ($h.slow) {
+        $script:failStreak = 0
+        if ($sticky -or $browserOKFresh) {
+            # Sticky winner / свежий OK браузера: задержка не повод рвать работающий поток
+            $script:slowStreak = 0
+            if (($nowSec - $script:lastSlowIgnoreLog) -ge 120) {
+                $script:lastSlowIgnoreLog = $nowSec
+                $whyKeep = if ($sticky) { 'sticky: стратегия работает уже {0} мин' -f [math]::Floor($uptimeSec / 60) } else { 'браузер подтверждает свежие загрузки медиа' }
+                Write-Log ('Задержка {0}мс, но стратегию не меняю ({1})' -f $avg, $whyKeep) 'DarkYellow'
+            }
+        } else { $script:slowStreak++ }
+    }
     else { $script:failStreak = 0; $script:slowStreak = 0 }
 
     # Telegram-домен падает, но YouTube жив -> обычно это НЕ чинится сменой стратегии,
@@ -889,56 +1284,72 @@ function Do-Cycle {
         if (-not $h.tg.ok -and $h.ok) { $script:tgStreak++ } else { $script:tgStreak = 0 }
     } else { $script:tgStreak = 0 }
 
-    $doSwitch = ($script:failStreak -ge $Cfg.failSwitchCount) -or ($script:slowStreak -ge $Cfg.slowSwitchCount) -or ($script:tgStreak -ge $Cfg.failSwitchCount) -or $browserReportsFail
+    $doSwitch = ($script:failStreak -ge $Cfg.failSwitchCount) -or ($script:slowStreak -ge $Cfg.slowSwitchCount) -or ($script:tgStreak -ge $Cfg.failSwitchCount) -or $browserFail
     if (-not $doSwitch) { return }
 
     # --- ПЕРЕКЛЮЧЕНИЕ ---
     $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $durSec = [math]::Max(1, ($nowSec - $script:strategyStartedAt))
+    $upTxt = if ($durSec -ge 60) { '{0}м' -f [math]::Floor($durSec / 60) } else { '{0}с' -f $durSec }
     Update-StrategyScore -StrategyName $script:current.Name -DurationSec $durSec -Failed $true
     if ($script:activeVariantIdx -ge 0) {
         Update-StrategyScore -Key ('{0}|v{1}' -f $script:current.Name, $script:activeVariantIdx) -DurationSec $durSec -Failed $true
     }
+    # не возвращаемся к упавшей стратегии cooldownMinutes
+    Set-StrategyCooldown -StrategyName $script:current.Name
 
     $next = Get-NextBestStrategy -CurrentStrategy $script:current -AllStrategies $strategies
-    $nameList = @($strategies | ForEach-Object { $_.Name })
-    $script:idxCur = [array]::IndexOf($nameList, $next.Name)
 
     # выбираем лучшую вариацию disorder для следующей стратегии
-    $vi = Get-BestVariantIndex -StrategyName $next.Name
-    $script:activeVariantIdx = $vi
-    $script:variantOverride = Get-VariantOverrideString -VariantIdx $vi
+    Set-ActiveVariant -StrategyName $next.Name
 
     $curScore = if ($script:Stats.ContainsKey($script:current.Name)) { [math]::Round($script:Stats[$script:current.Name].Score, 1) } else { 100 }
     $nextScore = if ($script:Stats.ContainsKey($next.Name)) { [math]::Round($script:Stats[$next.Name].Score, 1) } else { 100 }
     $varTxt = (Get-VariantLogText -VariantOverride $script:variantOverride -VariantIdx $script:activeVariantIdx) -replace '^ \| disorder: ', ' disorder='
 
-    $reason = if ($browserReportsFail) { 'браузер: поток не грузится' }
+    $reason = if ($browserFail -and $browserFailFast) { 'браузер: {0} ошиб(ки) подряд за {1}с, {2}' -f $browserFailChain, [math]::Round($browserFailSpanMs / 1000.0, 1), $browserFailErr }
+              elseif ($browserFail) { 'браузер: {0}, нет успешных сегментов {1}с' -f $browserFailErr, [math]::Round($browserFailAgeMs / 1000.0, 1) }
               elseif ($script:failStreak -ge $Cfg.failSwitchCount) { 'связь падает ({0} подряд)' -f $script:failStreak }
               elseif ($script:tgStreak -ge $Cfg.failSwitchCount) { 'Telegram-домен недоступен ({0} подряд)' -f $script:tgStreak }
               else { 'задержка высокая ({0} подряд, avg={1}мс)' -f $script:slowStreak, $avg }
-    Write-Log ('ПЕРЕКЛЮЧЕНИЕ: {0} (ранг: {1}) -> {2} (ранг: {3}){4} [{5}]' -f $script:current.Name, $curScore, $next.Name, $nextScore, $varTxt, $reason) 'Magenta'
+    Write-Log ('ПЕРЕКЛЮЧЕНИЕ: {0} (ранг: {1}) -> {2} (ранг: {3}){4} [{5} | отработала {6}]' -f $script:current.Name, $curScore, $next.Name, $nextScore, $varTxt, $reason, $upTxt) 'Magenta'
 
     Stop-Winws
-    if (Start-Strategy -Strategy $next) {
-        $script:current = $next
-        $script:strategyStartedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $started = $false
+    $tries = 0
+    while (-not $started -and $tries -lt $strategies.Count) {
+        $tries++
+        if ($tries -gt 1) { Stop-Winws }
+        Set-ActiveVariant -StrategyName $next.Name
+        if (Start-Strategy -Strategy $next) {
+            $started = $true
+        } else {
+            Write-Log ('Не удалось запустить {0}, пробую следующую' -f $next.Name) 'Red'
+            Set-StrategyCooldown -StrategyName $next.Name
+            $next = Get-NextBestStrategy -CurrentStrategy $script:current -AllStrategies $strategies
+        }
+    }
+    if ($started) {
+        Reset-AfterSwitch -Strategy $next -Why 'switch'
         Write-Log ('Теперь активна: {0}' -f $script:current.Name) 'Green'
     } else {
-        Write-Log ('Не удалось запустить {0}, пробую следующую' -f $next.Name) 'Red'
+        Write-Log 'Не удалось запустить ни одну стратегию — остаюсь на текущей (перезапущу позже)' 'Red'
+        $script:failStreak = 0; $script:slowStreak = 0; $script:tgStreak = 0
+        $script:grace = $Cfg.graceCycles
     }
-    $script:failStreak = 0; $script:slowStreak = 0; $script:tgStreak = 0; $script:grace = $Cfg.graceCycles
-    $script:hist.Clear()
-    Set-TrayText ('[switch] ' + $script:current.Name)
 }
 
 # ---------- приёмник браузера ----------
 function Start-BrowserListener {
     if (-not $Cfg.browserListen) { return }
     $prefix = 'http://127.0.0.1:{0}/' -f $Cfg.browserPort
-    $script:bstate = [hashtable]::Synchronized(@{ lastTs = 0; status = 'IDLE'; oks = 0; fails = 0; topErr = ''; videoId = ''; listenerError = ''; lastLogTs = 0 })
+    $script:bstate = [hashtable]::Synchronized(@{
+        lastTs = 0; status = 'IDLE'; oks = 0; fails = 0; topErr = ''; videoId = ''; listenerError = ''; lastLogTs = 0
+        okTs = 0; lastFailTs = 0; failChain = 0; failChainStart = 0; failTimes = @(); suppressUntil = 0; lastEvent = ''
+    })
+    $script:bstate.suppressUntil = [long]$script:browserSuppressUntil
     $listenerScript = {
-        param($state, $prefix, $logFile)
+        param($state, $prefix, $logFile, $failWindowMs)
         $l = New-Object System.Net.HttpListener
         $l.Prefixes.Add($prefix)
         try { $l.Start() } catch { $state.listenerError = $_.Exception.Message; return }
@@ -952,17 +1363,48 @@ function Start-BrowserListener {
                     $body = $sr.ReadToEnd(); $sr.Close()
                     try {
                         $j = $body | ConvertFrom-Json
-                        $prev = $state.status
-                        $state.lastTs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-                        $state.status = $j.status
-                        $state.oks = $j.oks; $state.fails = $j.fails
-                        $state.topErr = $j.topErr; $state.videoId = $j.videoId
                         $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                        $prev = [string]$state.status
+                        $st = [string]$j.status
+                        $hasEvt = $j.PSObject.Properties.Name -contains 'event'
+                        $evt = if ($hasEvt -and $j.event) { [string]$j.event } elseif ($st -eq 'FAIL') { 'fail' } else { 'ok' }
+                        $state.lastTs = $now
+                        $state.oks = $j.oks; $state.fails = $j.fails
+                        if ($j.PSObject.Properties.Name -contains 'topErr') { $state.topErr = [string]$j.topErr }
+                        if ($j.PSObject.Properties.Name -contains 'videoId') { $state.videoId = [string]$j.videoId }
+                        $state.lastEvent = $evt
+                        if ($evt -eq 'fail') {
+                            # После свитча старые соединения ещё могут сыпать ошибками — не считаем их.
+                            if ($now -ge [long]$state.suppressUntil) {
+                                # Скользящее окно: храним только ошибки за последние failWindowMs (антидребезг).
+                                $old = @($state.failTimes)
+                                $fresh = @($old | Where-Object { ($now - [long]$_) -le [long]$failWindowMs })
+                                $fresh += $now
+                                $state.failTimes = @($fresh)
+                                $state.failChain = @($fresh).Count
+                                $state.failChainStart = [long]$fresh[0]
+                                $state.lastFailTs = $now
+                                $state.status = 'FAIL'
+                            }
+                        } elseif ($evt -eq 'ok') {
+                            $state.okTs = $now
+                            $state.failChain = 0
+                            $state.failChainStart = 0
+                            $state.failTimes = @()
+                            $state.lastFailTs = 0
+                            $state.status = 'OK'
+                        } elseif ($evt -eq 'idle') {
+                            $state.failChain = 0
+                            $state.failChainStart = 0
+                            $state.failTimes = @()
+                            $state.lastFailTs = 0
+                            $state.status = 'IDLE'
+                        }
                         $isFail = ($state.status -eq 'FAIL')
-                        $recovered = ($prev -eq 'FAIL' -and $state.status -ne 'FAIL')
+                        $recovered = ($prev -eq 'FAIL' -and $state.status -eq 'OK')
                         if (($isFail -or $recovered) -and ($now - $state.lastLogTs) -gt 15000) {
                             $state.lastLogTs = $now
-                            try { Add-Content -LiteralPath $logFile -Value ('{0}  БРАУЗЕР: status={1} fails={2} soft={3} topErr={4} video={5}' -f (Get-Date -Format 'HH:mm:ss'), $state.status, $state.fails, $state.soft, $state.topErr, $state.videoId) -Encoding UTF8 } catch {}
+                            try { Add-Content -LiteralPath $logFile -Value ('{0}  БРАУЗЕР: status={1} fails={2} chain={3} topErr={4} video={5}' -f (Get-Date -Format 'HH:mm:ss'), $state.status, $state.fails, $state.failChain, $state.topErr, $state.videoId) -Encoding UTF8 } catch {}
                         }
                     } catch {}
                 }
@@ -972,7 +1414,8 @@ function Start-BrowserListener {
             } catch {}
         }
     }
-    $ps = [powershell]::Create().AddScript($listenerScript).AddArgument($script:bstate).AddArgument($prefix).AddArgument($LogFile)
+    $failWindowMs = [long]([double]$Cfg.browserFailWindowSec * 1000)
+    $ps = [powershell]::Create().AddScript($listenerScript).AddArgument($script:bstate).AddArgument($prefix).AddArgument($LogFile).AddArgument($failWindowMs)
     $ps.RunspacePool = $Pool
     [void]$ps.BeginInvoke()
     Write-Log ('Приёмник браузера: http://127.0.0.1:{0}/ (расширение шлёт сюда)' -f $Cfg.browserPort) 'DarkGray'
@@ -1060,12 +1503,22 @@ function New-TrayIcon {
 }
 
 # ---------- живая консоль (отдельное окно, не влияет на работу AutoSwitch) ----------
+# Пишем скрипт во временный .ps1 и запускаем через -File — так надёжнее, чем передавать
+# многословную строку с кавычками через -Command (там легко сломать экранирование и
+# получить ту самую "белиберду" вместо скрипта, как в старой версии).
 function Start-LiveConsole {
-    $cmd = '$Host.UI.RawUI.WindowTitle = "AutoSwitch - живая консоль (можно закрыть, AutoSwitch продолжит работать)"; ' +
-           'Write-Host "Это ЖИВОЙ лог. Закрытие этого окна НЕ остановит AutoSwitch (он работает скрыто в трее)." -ForegroundColor Yellow; ' +
-           'Write-Host "---------------------------------------------------------------" -ForegroundColor DarkGray; ' +
-           ('Get-Content -LiteralPath "{0}" -Wait -Tail 40' -f $LogFile)
-    Start-Process powershell.exe -ArgumentList @('-NoProfile', '-NoExit', '-Command', $cmd)
+    $tmp = Join-Path $env:TEMP ('AutoSwitch-console-{0}.ps1' -f [guid]::NewGuid())
+    $scriptLines = @(
+        '$Host.UI.RawUI.WindowTitle = "AutoSwitch - живая консоль (можно закрыть, AutoSwitch продолжит работать)"',
+        '$Host.UI.RawUI.BackgroundColor = "Black"',
+        '$Host.UI.RawUI.ForegroundColor = "Green"',
+        'Clear-Host',
+        'Write-Host "Это ЖИВОЙ лог. Закрытие этого окна НЕ остановит AutoSwitch (он работает скрыто в трее)." -ForegroundColor Yellow',
+        'Write-Host "---------------------------------------------------------------" -ForegroundColor DarkGray',
+        ('Get-Content -LiteralPath "{0}" -Wait -Tail 40' -f $LogFile)
+    )
+    Set-Content -LiteralPath $tmp -Value $scriptLines -Encoding UTF8
+    Start-Process powershell.exe -ArgumentList @('-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $tmp + '"'))
 }
 
 # ---------- запуск ----------
@@ -1107,18 +1560,58 @@ if (-not $Console) {
     $miNext = $menu.Items.Add('Сменить стратегию вручную')
     $miNext.add_Click({
         $next = Get-NextBestStrategy -CurrentStrategy $script:current -AllStrategies $strategies
-        $vi = Get-BestVariantIndex -StrategyName $next.Name
-        $script:activeVariantIdx = $vi
-        $script:variantOverride = Get-VariantOverrideString -VariantIdx $vi
+        Set-ActiveVariant -StrategyName $next.Name
         Write-Log ('Ручное переключение -> {0}' -f $next.Name) 'Magenta'
         Stop-Winws
         if (Start-Strategy -Strategy $next) {
-            $script:current = $next
-            $script:strategyStartedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            Reset-AfterSwitch -Strategy $next -Why 'manual'
+            Write-Log ('Теперь активна: {0}' -f $script:current.Name) 'Green'
+        } else {
+            Write-Log ('Не удалось запустить {0}' -f $next.Name) 'Red'
         }
         $miCurrent.Text = ('Текущая: ' + $script:current.Name)
-        Set-TrayText ('[manual] ' + $script:current.Name)
     })
+
+    $script:miTg = New-Object System.Windows.Forms.ToolStripMenuItem
+    $script:miTg.Text = 'Telegram (TgWsProxy): авто-домены в zapret'
+    $script:miTg.Checked = [bool]$Cfg.telegramAuto
+    $script:miTg.ToolTipText = 'Автоматически читать домены из настроек TgWsProxy, добавлять их в zapret (list-general-user.txt) и проверять Telegram-канал. Переживает обновления TgWsProxy и zapret.'
+    $script:miTg.add_Click({
+        $Cfg.telegramAuto = -not [bool]$Cfg.telegramAuto
+        $script:miTg.Checked = [bool]$Cfg.telegramAuto
+        Save-ConfigKey -Key 'telegramAuto' -Value ([bool]$Cfg.telegramAuto)
+        $script:lastTgwsSync = [long]0
+        [void](Sync-TgwsIntegration -Force)
+        Add-ExtraDomains
+        if ($Cfg.telegramAuto) { Write-Log 'Telegram (TgWsProxy): авто-домены включены' 'Cyan' }
+        else                   { Write-Log 'Telegram (TgWsProxy): авто-домены выключены (строки в zapret остаются)' 'Yellow' }
+    })
+    $null = $menu.Items.Add($script:miTg)
+
+    $script:miAutostart = New-Object System.Windows.Forms.ToolStripMenuItem
+    $script:miAutostart.Text = 'Автозапуск с Windows (при входе в систему)'
+    $script:miAutostart.Checked = Test-AutoSwitchAutostart
+    $script:miAutostart.ToolTipText = 'Добавить/убрать AutoSwitch из автозапуска Windows. Включённый автозапуск создаёт задачу в Планировщике (старт в трее при входе, без запроса UAC).'
+    $script:miAutostart.add_Click({
+        try {
+            if (Test-AutoSwitchAutostart) {
+                if (Unregister-AutoSwitchAutostart) { Write-Log 'Автозапуск с Windows выключен' 'Yellow' }
+            } else {
+                $mode = Register-AutoSwitchAutostart
+                if ($mode -eq 'task') {
+                    Write-Log 'Автозапуск с Windows включён (Планировщик: при входе в систему, скрыто, без UAC)' 'Green'
+                } elseif ($mode -eq 'shortcut') {
+                    Write-Log 'Автозапуск с Windows включён (ярлык в автозагрузке; при входе Windows попросит права)' 'Yellow'
+                } else {
+                    Write-Log 'Не удалось включить автозапуск с Windows' 'Red'
+                }
+            }
+        } catch {
+            Write-Log ('Автозапуск: ошибка ' + $_.Exception.Message) 'Red'
+        }
+        $script:miAutostart.Checked = Test-AutoSwitchAutostart
+    })
+    $null = $menu.Items.Add($script:miAutostart)
 
     $miResetStats = $menu.Items.Add('Сбросить рейтинг (новая сеть/комп)')
     $miResetStats.ToolTipText = 'Удаляет накопленную статистику стратегий, чтобы начать обучение заново на новом интернете'

@@ -1,53 +1,90 @@
-# Установка AutoSwitch на новый компьютер
+# Установка AutoSwitch (DPI Switcher)
 
-## Шаг 1. zapret
-Скачай и распакуй zapret (discord-youtube сборку) с официального источника:
-https://github.com/bol-van/zapret (или готовую сборку `zapret-discord-youtube`,
-например с её релизов) — куда угодно, например `C:\dpi\zapret-discord-youtube-2.0.0`.
+Есть два способа: **автоустановщик** (рекомендуется) и **ручная установка** из zip.
+Полное описание возможностей — в [README.md](README.md), установка расширения — в
+[EXTENSION-INSTALL.md](EXTENSION-INSTALL.md).
 
-Важно: AutoSwitch сам находит эту папку автоматически (`zapretDir: auto`) — просто
-положи её **рядом** с AutoSwitch (см. шаг 2), не внутри неё.
+---
 
-## Шаг 2. AutoSwitch
-1. Создай папку, например `C:\dpi` (если её ещё нет).
-2. Распакуй `AutoSwitch-v<версия>.zip` прямо в эту папку — чтобы рядом лежали:
-   ```
-   C:\dpi\AutoSwitch.ps1
+## Вариант 1. Автоустановщик (рекомендуется)
+
+1. Откройте [Releases](https://github.com/modesthatred/zepret-dpi-switcher-skyslamp/releases/latest)
+   и скачайте **`AutoSwitch-Setup-v<версия>.exe`**.
+2. Запустите файл. Если SmartScreen предупреждает о неизвестном издателе:
+   **Подробнее → Выполнить в любом случае** (файл не подписан сертификатом, это нормально
+   для открытого проекта).
+3. В окне установки:
+   - папку можно оставить по умолчанию (`C:\Program Files\AutoSwitch`);
+   - галочка **«Запускать AutoSwitch при входе в Windows»** уже стоит — оставьте, если
+     хотите автозапуск (потом её всегда можно переключить в меню трея);
+   - **«Создать ярлык на рабочем столе»** — по желанию.
+4. Нажмите **Установить**. Установщик:
+   - скопирует AutoSwitch, расширение, конфиг и документацию;
+   - скачает и распакует последний **zapret-discord-youtube** с GitHub;
+   - создаст задачу автозапуска (если галочка стоит), ярлыки и деинсталлятор.
+5. В конце нажмите **«Запустить DPI Switcher сейчас»**. Подтвердите UAC (нужен для WinDivert).
+   В трее появится синий значок **DPI**.
+6. Установите расширение браузера по шагам из [EXTENSION-INSTALL.md](EXTENSION-INSTALL.md)
+   (необязательно, но рекомендуется).
+
+**Удаление:** «Параметры → Приложения → Установленные приложения → AutoSwitch (DPI Switcher) →
+Удалить» (или ярлык «Удалить AutoSwitch» в меню Пуск). Деинсталлятор остановит AutoSwitch и
+`winws`, уберёт автозапуск, скачанный zapret, логи и рейтинг.
+
+---
+
+## Вариант 2. Ручная установка (портативный zip)
+
+1. Скачайте **zapret-discord-youtube** со страницы
+   [Flowseal/zapret-discord-youtube/releases](https://github.com/Flowseal/zapret-discord-youtube/releases)
+   (файл `zapret-discord-youtube-<версия>.zip`) и распакуйте, например, в
+   `C:\dpi\zapret-discord-youtube-2.0.0`.
+2. Скачайте **`AutoSwitch-v<версия>.zip`** из
+   [Releases](https://github.com/modesthatred/zepret-dpi-switcher-skyslamp/releases/latest)
+   и распакуйте **в ту же папку** `C:\dpi`. Должно получиться:
+
+   ```text
    C:\dpi\AutoSwitch.exe
+   C:\dpi\AutoSwitch.ps1
+   C:\dpi\AutoSwitch.config.json
    C:\dpi\autoswitch-extension\
-   C:\dpi\zapret-discord-youtube-2.0.0\   <- из шага 1
+   C:\dpi\zapret-discord-youtube-2.0.0\bin\winws2.exe
    ```
-3. Запусти `AutoSwitch.exe` (двойной клик) — появится иконка в трее «DPI».
-   При первом запуске Windows попросит права администратора один раз (это
-   нормально, winws/winws2 требует их для драйвера WinDivert).
-   Если `AutoSwitch.exe` не входил в архив (старая сборка пакета) — используй
-   `AutoSwitch-Tray.vbs` вместо него.
 
-## Шаг 3. (опционально) автозапуск с Windows
-Один раз от администратора:
-```
-AutoSwitch.exe -InstallAutostart
-```
-Убрать автозапуск:
-```
-AutoSwitch.exe -UninstallAutostart
-```
+   Если версия zapret другая — не страшно: при `zapretDir: "auto"` AutoSwitch сам найдёт
+   свежайшую папку `zapret-discord-youtube-*` рядом с собой.
+3. Запустите `AutoSwitch.exe`. Он сам запросит права администратора (они нужны для WinDivert)
+   и свернётся в трей со значком **DPI**. Окна консоли не будет.
+4. Автозапуск: правый клик по значку **DPI** → **«Автозапуск с Windows (при входе в систему)»**.
+   Галочка появится — готово. Выключить — нажать ещё раз.
+5. Расширение браузера — по инструкции [EXTENSION-INSTALL.md](EXTENSION-INSTALL.md).
 
-## Шаг 4. (опционально) расширение браузера
-Для точного определения реальных обрывов потока (не только по пробам):
-1. `chrome://extensions` (или `edge://extensions`) → включить «Режим разработчика».
-2. «Загрузить распакованное» → выбрать папку `autoswitch-extension` рядом с AutoSwitch.
+### Если `AutoSwitch.exe` отсутствует или не запускается
 
-## Важно про рейтинг стратегий
-Архив **не содержит** `AutoSwitch.stats.json` — это обучение под конкретную сеть/провайдера.
-На новом компьютере/сети AutoSwitch начнёт учиться заново с нуля (это нормально, и
-правильно — старый рейтинг был подобран под другую сеть). Если всё же перенёс файл
-`AutoSwitch.stats.json` со старого компа и хочешь сбросить его — в трее есть кнопка
-«Сбросить рейтинг (новая сеть/комп)».
+- `AutoSwitch-Tray.vbs` — запуск в трей без exe (через `powershell.exe`, запросит UAC).
+- `AutoSwitch-Console.bat` — запуск с видимым окном и живым логом (для отладки).
+- Флаги: `AutoSwitch.exe -InstallAutostart`, `-UninstallAutostart`, `-Console`, `-Benchmark`,
+  `-ZapretDir "<путь>"`, `-StartStrategy "<файл.bat>"`.
 
-## Как собрать пакет для переноса (для себя же, на будущее)
-На компьютере с рабочей версией AutoSwitch:
-```
-powershell -ExecutionPolicy Bypass -File AutoSwitch-MakePackage.ps1
-```
-Появится `dist\AutoSwitch-v<версия>.zip` — его и переносить на новый комп (шаг 2 выше).
+---
+
+## Автозапуск: как это работает
+
+- Включение/выключение — галочка **«Автозапуск с Windows (при входе в систему)»** в меню трея.
+- Создаётся задача **`AutoSwitch`** в Планировщике задач: запуск при входе в систему, скрыто,
+  с правами администратора (поэтому при входе в Windows нет повторного запроса UAC).
+- Если Планировщик недоступен, создаётся ярлык `AutoSwitch.lnk` в папке автозагрузки
+  (в этом случае Windows может запросить UAC при входе).
+- Ручные команды: `AutoSwitch.exe -InstallAutostart` и `AutoSwitch.exe -UninstallAutostart`.
+- При удалении через установщик задача автозапуска удаляется.
+
+---
+
+## Если что-то не работает
+
+- **«Не найдена папка zapret»** — положите папку `zapret-discord-youtube-*` рядом с
+  `AutoSwitch.exe` или пропишите полный путь в `zapretDir` в `AutoSwitch.config.json`.
+- **Значок не виден** — нажмите `^` возле часов на панели задач.
+- **Не скачался zapret в установщике** — проверьте интернет/доступ к GitHub и поставьте
+  zapret вручную (вариант 2), затем запустите `AutoSwitch.exe`.
+- **Лог:** `AutoSwitch.log` в папке AutoSwitch.

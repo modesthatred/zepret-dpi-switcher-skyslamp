@@ -1,28 +1,37 @@
 ﻿<#
   AutoSwitch-MakePackage.ps1
-  Собирает переносимый пакет AutoSwitch (без привязки к текущей сети/компу)
-  в C:\dpi\dist\AutoSwitch-v<версия>.zip.
+  Собирает релизные файлы AutoSwitch в C:\dpi\dist:
+    * AutoSwitch-v<версия>.zip       — переносимый пакет (без zapret, логов и рейтинга);
+    * AutoSwitch-Setup-v<версия>.exe — автоустановщик (с ключом -Installer).
 
-  Что ВКЛЮЧАЕТ: сам скрипт, лаунчеры, конфиг (чистый шаблон), расширение браузера,
-  README/Roadmap, INSTALL.md.
-  Что НЕ включает: AutoSwitch.log, logs\, AutoSwitch.stats*.json (это рейтинг под
-  конкретную сеть), саму папку zapret (её нужно класть/скачивать отдельно), .git, Old\.
+  Установщик (Inno Setup) сам:
+    * копирует AutoSwitch, расширение, документацию и конфиг;
+    * скачивает и распаковывает последний zapret (Flowseal/zapret-discord-youtube);
+    * по галочке ставит автозапуск с Windows (та же задача Планировщика, что и в трее);
+    * создаёт ярлыки, установщик/деинсталлятор в «Установка и удаление программ».
 
-  Запуск: правой кнопкой -> "Выполнить с помощью PowerShell" либо
+  Использование (из папки с AutoSwitch):
     powershell -ExecutionPolicy Bypass -File AutoSwitch-MakePackage.ps1
+    powershell -ExecutionPolicy Bypass -File AutoSwitch-MakePackage.ps1 -Installer
+    powershell -ExecutionPolicy Bypass -File AutoSwitch-MakePackage.ps1 -Installer -Iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 #>
+param(
+    [switch]$Installer,
+    [string]$Iscc
+)
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# версия берём прямо из AutoSwitch.ps1, чтобы не рассинхронизировать вручную
-$verLine = Get-Content -LiteralPath (Join-Path $Root 'AutoSwitch.ps1') | Where-Object { $_ -match "^\`$AutoSwitchVersion\s*=\s*'([^']+)'" } | Select-Object -First 1
+# Берём версию из AutoSwitch.ps1, чтобы не синхронизировать вручную.
+$verLine = Get-Content -LiteralPath (Join-Path $Root 'AutoSwitch.ps1') -Encoding UTF8 | Where-Object { $_ -match "^\`$AutoSwitchVersion\s*=\s*'([^']+)'" } | Select-Object -First 1
 $version = if ($verLine -match "'([^']+)'") { $matches[1] } else { 'unknown' }
 
 $distDir = Join-Path $Root 'dist'
 if (-not (Test-Path -LiteralPath $distDir)) { New-Item -ItemType Directory -Path $distDir -Force | Out-Null }
 
-$stageDir = Join-Path $env:TEMP ('AutoSwitch-package-' + [guid]::NewGuid())
+$stageDir = Join-Path $distDir '_stage'
+if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
 $filesToCopy = @(
@@ -31,42 +40,55 @@ $filesToCopy = @(
     'AutoSwitch.bat',
     'AutoSwitch-Console.bat',
     'AutoSwitch-Tray.vbs',
-    'AutoSwitch-README.md',
+    'AutoSwitch.config.json',
+    'AutoSwitch.extra-domains.txt',
+    'README.md',
+    'INSTALL.md',
+    'EXTENSION-INSTALL.md',
+    'CHANGELOG.md',
+    'LICENSE',
     'AutoSwitch-ROADMAP.md',
-    'AutoSwitch-MakePackage.ps1',
-    'INSTALL.md'
+    'AutoSwitch-MakePackage.ps1'
 )
 if (-not (Test-Path -LiteralPath (Join-Path $Root 'AutoSwitch.exe'))) {
-    Write-Host 'Внимание: AutoSwitch.exe не найден рядом — пакет соберётся без него (fallback на .bat/.vbs).' -ForegroundColor Yellow
-    Write-Host 'Собери его из launcher\ (dotnet publish) и положи рядом, если хочешь включить в пакет.' -ForegroundColor DarkYellow
+    Write-Host 'Внимание: AutoSwitch.exe не найден рядом — пакет будет без exe (fallback на .bat/.vbs).' -ForegroundColor Yellow
+    Write-Host 'Соберите его из launcher\ (dotnet publish) и положите рядом, если нужен exe.' -ForegroundColor DarkYellow
 }
 foreach ($f in $filesToCopy) {
     $src = Join-Path $Root $f
-    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $f) -Force }
+    if (-not (Test-Path -LiteralPath $src)) { throw ('Не найден обязательный файл: ' + $src) }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $f) -Force
 }
 
-# чистый конфиг-шаблон: берём текущий, но срезаем всё, что относится к конкретной сети/машине
-$cfgSrc = Join-Path $Root 'AutoSwitch.config.json'
-if (Test-Path -LiteralPath $cfgSrc) {
-    Copy-Item -LiteralPath $cfgSrc -Destination (Join-Path $stageDir 'AutoSwitch.config.json') -Force
-}
-$extraSrc = Join-Path $Root 'AutoSwitch.extra-domains.txt'
-if (Test-Path -LiteralPath $extraSrc) {
-    Copy-Item -LiteralPath $extraSrc -Destination (Join-Path $stageDir 'AutoSwitch.extra-domains.txt') -Force
-}
-
-# расширение браузера целиком
+# Расширение браузера
 $extSrc = Join-Path $Root 'autoswitch-extension'
-if (Test-Path -LiteralPath $extSrc) {
-    Copy-Item -LiteralPath $extSrc -Destination (Join-Path $stageDir 'autoswitch-extension') -Recurse -Force
+if (-not (Test-Path -LiteralPath $extSrc)) { throw ('Не найдена папка расширения: ' + $extSrc) }
+Copy-Item -LiteralPath $extSrc -Destination (Join-Path $stageDir 'autoswitch-extension') -Recurse -Force
+
+# Скрипты установщика/деинсталлятора (нужны setup.exe и полезны в портативном пакете)
+$instSrc = Join-Path $Root 'installer'
+$instDst = Join-Path $stageDir 'installer'
+New-Item -ItemType Directory -Path $instDst -Force | Out-Null
+foreach ($f in @('install-zapret.ps1', 'cleanup.ps1')) {
+    Copy-Item -LiteralPath (Join-Path $instSrc $f) -Destination (Join-Path $instDst $f) -Force
 }
 
-# НЕ копируем: AutoSwitch.log, logs\, AutoSwitch.stats*.json, zapret-discord-youtube-*, Old\, .git, dist\
-
+# Портативный zip (содержимое — в корне архива, без вложенной папки)
 $zipPath = Join-Path $distDir ('AutoSwitch-v{0}.zip' -f $version)
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -Force
-Remove-Item -LiteralPath $stageDir -Recurse -Force
+$zipItem = Get-Item -LiteralPath $zipPath
+Write-Host ('Портативный пакет: {0} ({1:N1} КБ)' -f $zipItem.FullName, ($zipItem.Length / 1KB)) -ForegroundColor Green
 
-Write-Host ('Готово: {0}' -f $zipPath) -ForegroundColor Green
-Write-Host 'Распакуй этот архив в папку рядом с zapret-discord-youtube-* на новом компьютере.' -ForegroundColor DarkGray
+try {
+    if ($Installer) {
+        & (Join-Path $instSrc 'Build-Installer.ps1') -StageDir $stageDir -Version $version -Iscc $Iscc
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw ('Сборка установщика не удалась, код ' + $LASTEXITCODE) }
+    }
+} finally {
+    if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Write-Host ''
+Write-Host 'Готово. Файлы в dist\' -ForegroundColor Green
+Write-Host 'Помните: zapret в пакет не входит — установщик скачает его сам, а для zip его нужно положить рядом вручную.' -ForegroundColor DarkGray

@@ -34,7 +34,17 @@
   "injectDomains": true,
   "telegramProbe": true,
   "telegramSwitch": false,
+  "telegramAuto": true,
+  "tgwsConfigPath": "",
+  "tgwsSyncSec": 30,
   "browserListen": true,
   "browserPort": 8787,
-  "extraDomains": [ "modesthate.dpdns.org" ]
+  "stickyMinutes": 10,
+  "cooldownMinutes": 5,
+  "browserFailConfirm": 2,
+  "browserFailWindowSec": 5,
+  "browserStallConfirmSec": 8,
+  "browserStabilizeSec": 15,
+  "browserOkFreshSec": 6,
+  "extraDomains": []
 }
